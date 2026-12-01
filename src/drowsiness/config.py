@@ -22,7 +22,7 @@ import yaml
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "default_config.yaml"
 
 CAMERA_BACKENDS = ("auto", "msmf", "dshow", "any")
-# auto: app.py picks guided for a live camera, passive for a video file
+# auto: app.py resolves it to passive at startup (guided only on `g` or when asked)
 CALIBRATION_MODES = ("auto", "guided", "passive")
 
 

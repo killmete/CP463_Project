@@ -254,6 +254,20 @@ def test_auto_calibration_mode_is_passive():
         assert resolve_calibration_mode(explicit) is explicit
 
 
+# กล้องสด + --calibration guided + --mute -> passive (ไม่มีบี๊บบอกให้ลืมตา); ไฟล์วิดีโอคง guided
+@pytest.mark.parametrize("source, expected", [(0, "passive"), ("clip.mp4", "guided")])
+def test_guided_without_sound_on_camera_falls_back_to_passive(caplog, source, expected):
+    cfg = load_config(
+        overrides={
+            "capture": {"source": source},
+            "calibration": {"mode": "guided"},
+            "alerts": {"sound": False},
+        }
+    )
+    assert resolve_calibration_mode(cfg).calibration.mode == expected
+    assert ("needs sound" in caplog.text) is (expected == "passive")
+
+
 # ปุ่ม g: ต้องมีเสียง ไม่งั้นไม่เริ่ม guided (บี๊บคือสัญญาณให้ลืมตา)
 class _Monitor:
     def __init__(self):

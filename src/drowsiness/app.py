@@ -217,8 +217,16 @@ def resolve_calibration_mode(cfg: Config) -> Config:
 
     Startup never asks for guided steps on its own: the app may be restarted while
     driving. Guided runs on the `g` key (while parked) or with `--calibration guided`.
+    Guided on a live camera with sound turned off (`--mute`) also becomes passive, like
+    the `g` key: the beep is the only cue to reopen the eyes. A video file keeps guided
+    (a replay has no driver to cue, and headless replays are muted anyway).
     """
-    if cfg.calibration.mode != "auto":
+    # กล้องสด + guided + ปิดเสียง -> passive (เหมือนปุ่ม g: ไม่มีบี๊บบอกให้ลืมตา)
+    source = cfg.capture.source
+    live = isinstance(source, int) or str(source).isdigit()
+    if cfg.calibration.mode == "guided" and live and not cfg.alerts.sound:
+        log.warning("guided calibration needs sound (a beep says when to open your eyes)")
+    elif cfg.calibration.mode != "auto":
         return cfg
     calibration = dataclasses.replace(cfg.calibration, mode="passive")
     return dataclasses.replace(cfg, calibration=calibration)
