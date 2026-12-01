@@ -105,11 +105,16 @@ def draw_logic(image: np.ndarray, out: LogicOutput) -> None:
     Plain text for development; the driver sees the banner (ui/banner.py).
     """
     m = out.metrics
+    # guided: ขั้นที่เท่าไร; calibrate ครั้งแรก (passive) ไม่ต่อท้าย; recalibrate: (recalibrating)
+    if "calibration_step" in m:
+        retry = " retry" if m.get("calibration_retry") else ""
+        suffix = f"  (guided step {int(m['calibration_step'])}/3{retry})"
+    elif m.get("calibrating") and out.state != DriverState.CALIBRATING:
+        suffix = "  (recalibrating)"
+    else:
+        suffix = ""
     lines = [
-        (
-            out.state.value + ("  (recalibrating)" if m.get("calibrating") else ""),
-            _STATE_COLORS[out.state],
-        ),  # fmt: skip
+        (out.state.value + suffix, _STATE_COLORS[out.state]),
         (", ".join(out.reasons) or "-", _WHITE),
         (
             f"closed {m.get('closed_s', 0.0):4.1f}s  off-road {m.get('off_road_s', 0.0):4.1f}s",

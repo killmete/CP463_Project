@@ -196,6 +196,23 @@ Evaluation protocol, given the leakage concerns above:
 - Approximate PERCLOS-P80 with EAR below 20% of the way from closed to
   calibrated open, i.e. `EAR < closed + 0.2 × (open − closed)`.
 
+### Note: guided calibration (after M5)
+M5 found that estimating the closed EAR as a fixed fraction of the open EAR misses
+drivers whose eyelids measure higher when closed (DMD subject 29: 0.45 × open,
+11 of 14 missed long closures), and that one fixed MAR threshold detected 93% of
+male vs 79% of female YawDD yawns (`docs/report.md`). Personalised EAR/MAR
+thresholds improve detection [M1], so the start-up calibration can now also
+*measure* each driver's closed-eye EAR and closed/open-mouth MAR in three guided
+steps (open eyes, closed eyes, open mouth). This makes P80 use the real `closed`
+value above, and gives a per-driver yawn threshold. It does not change the method
+family (still approach A). A deliberate closure reads lower than drooping, drowsy
+lids, so the measured closed EAR is never allowed below the passive estimate: guided
+can only make P80 more sensitive. Because one step asks the driver to close their eyes, it
+runs only on request while parked (key `g`, with drowsiness rules paused meanwhile);
+startup and recalibration with `c` stay passive. Not
+yet evaluated on the datasets (no `data/` on the dev machine): a simulation on the
+labelled DMD / NTHU-DDD / YawDD clips is the next step.
+
 ## 7. Limitations of this review
 - Several figures come from secondary sources, reviews or preprints. The ones
   used in `docs/report.md` were checked in November 2026: Euro NCAP timings,

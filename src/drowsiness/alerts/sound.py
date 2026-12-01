@@ -52,13 +52,19 @@ def _silence(seconds: float, rate: int) -> np.ndarray:
 
 
 # WARNING = บี๊บ 880 Hz สองครั้ง; ALARM = สลับ 1000/1500 Hz 4 ครั้ง (~1 วินาที)
+# CUE = บี๊บเบาๆ 660 Hz ครั้งเดียว 0.1 วินาที (บอกจังหวะหลับ/ลืมตาตอน calibrate)
 def make_patterns(rate: int, volume: float) -> dict[SoundCue, np.ndarray]:
-    """WARNING: two 880 Hz beeps. ALARM: ~1 s of alternating 1000/1500 Hz beeps."""
+    """WARNING: two 880 Hz beeps. ALARM: ~1 s of alternating 1000/1500 Hz beeps.
+    CUE: one short, gentle 660 Hz beep (guided calibration)."""
     warning = [_beep(880, 0.15, rate, volume), _silence(0.1, rate), _beep(880, 0.15, rate, volume)]
     alarm: list[np.ndarray] = []
     for i in range(4):
         alarm += [_beep(1500 if i % 2 else 1000, 0.2, rate, volume), _silence(0.05, rate)]
-    return {SoundCue.WARNING: np.concatenate(warning), SoundCue.ALARM: np.concatenate(alarm)}
+    return {
+        SoundCue.WARNING: np.concatenate(warning),
+        SoundCue.ALARM: np.concatenate(alarm),
+        SoundCue.CUE: _beep(660, 0.1, rate, volume * 0.6),
+    }
 
 
 # โหลด sounddevice ตอนใช้ และเช็คว่ามีลำโพงจริง
@@ -86,6 +92,8 @@ class SoundSink:
         self._clock = clock
         self._failed_at: float | None = None
         self._warned = False
+        self._alert_until = float("-inf")  # a WARNING/ALARM pattern plays until then
+        self._cue_waiting = False  # a CUE held back until that pattern has finished
         self._patterns = make_patterns(cfg.sample_rate, cfg.volume)
         self._factory = backend_factory
         self._backend: AudioBackend | None = None
@@ -117,22 +125,46 @@ class SoundSink:
 
     # -- worker thread ---------------------------------------------------------------
 
+    # รอคำสั่งถัดไป; ถ้ามี CUE ค้างอยู่ รอแค่จนเสียงเตือนจบ แล้วคืน CUE ให้เล่น
+    def _next(self) -> SoundCue | None:
+        if not self._cue_waiting:
+            return self._queue.get()
+        try:
+            return self._queue.get(timeout=max(0.0, self._alert_until - self._clock()))
+        except queue.Empty:  # waited out the pattern's length: it has finished
+            self._alert_until = float("-inf")
+            return SoundCue.CUE
+
     # thread เสียง: รับคำสั่งจาก queue แล้วเล่นหรือหยุด
     def _run(self) -> None:
         self._open()
-        while (cue := self._queue.get()) is not None:
+        while (cue := self._next()) is not None:
             # ยังไม่มีลำโพง: ข้ามจนถึงเวลาลองใหม่
             if self._backend is None:
+                self._cue_waiting = False
                 if cue == SoundCue.STOP or not self._retry_due():
                     continue
                 self._open()
                 if self._backend is None:
                     continue
+            # play() แทนที่เสียงที่กำลังเล่น: CUE จึงไม่ตัดเสียงเตือนที่ยังดังอยู่ แต่รอให้จบก่อน
+            if cue == SoundCue.CUE and self._clock() < self._alert_until:
+                self._cue_waiting = True  # an alert sound is playing: cue after it
+                continue
             try:
                 if cue == SoundCue.STOP:
                     self._backend.stop()
+                    self._alert_until = float("-inf")
+                    if self._cue_waiting:  # nothing plays any more: the cue can go now
+                        cue = SoundCue.CUE
+                        self._backend.play(self._patterns[cue], self.cfg.sample_rate)
                 else:
-                    self._backend.play(self._patterns[cue], self.cfg.sample_rate)  # non-blocking
+                    pattern = self._patterns[cue]
+                    self._backend.play(pattern, self.cfg.sample_rate)  # non-blocking
+                    if cue in (SoundCue.WARNING, SoundCue.ALARM):
+                        self._alert_until = self._clock() + len(pattern) / self.cfg.sample_rate
+                if cue == SoundCue.CUE:
+                    self._cue_waiting = False
             except Exception as exc:
                 self._fail(exc)
         if self._backend is not None:

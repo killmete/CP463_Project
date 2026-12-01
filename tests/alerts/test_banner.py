@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import cv2
 import numpy as np
 import pytest
 
 from drowsiness.alerts import AlertDecision, SoundCue
-from drowsiness.alerts.messages import ESCALATED, MESSAGES
+from drowsiness.alerts.messages import CALIBRATION_STEPS, ESCALATED, MESSAGES
 from drowsiness.types import AlertLevel, DriverState
 from drowsiness.ui import banner_height, draw_banner
 
@@ -23,7 +25,7 @@ def make(level=AlertLevel.WARNING, message="Look at the road", flash=False, toas
 
 
 # ทุกข้อความวาดอยู่ในกรอบ banner
-@pytest.mark.parametrize("message", [*MESSAGES.values(), ESCALATED])
+@pytest.mark.parametrize("message", [*MESSAGES.values(), ESCALATED, *CALIBRATION_STEPS.values()])
 @pytest.mark.parametrize("level", list(AlertLevel))
 def test_every_message_draws_inside_the_banner(level, message):
     image = blank()
@@ -76,6 +78,24 @@ def test_toast_is_drawn_below_the_debug_panels():
     image = blank()
     draw_banner(image, make(AlertLevel.INFO, None, toast="Calibrated - monitoring"), 0.0, 2.0)
     assert image[100:140].any() and not image[:100].any()
+
+
+# guided calibration: แถบความคืบหน้าตามขอบล่าง ยาวตาม progress
+@pytest.mark.parametrize("progress", [0.0, 0.5, 1.0, 1.7, -0.3])
+def test_calibration_progress_bar(progress):
+    image = blank()
+    d = AlertDecision(0.0, DriverState.CALIBRATING, AlertLevel.INFO, None, "Close your eyes",
+                      False, SoundCue.NONE, progress=progress)  # fmt: skip
+    draw_banner(image, d, 0.0, 2.0)
+    row = image[478]
+    filled = np.flatnonzero((row == 255).all(axis=1))
+    expected = round(640 * min(1.0, max(0.0, progress)))
+    assert filled.size == expected
+    if expected:
+        assert filled.min() == 0
+    no_bar = blank()
+    draw_banner(no_bar, dataclasses.replace(d, progress=None), 0.0, 2.0)
+    assert not np.array_equal(image[476:], no_bar[476:])  # the track is drawn even at 0
 
 
 # ภาพเล็กก็ยังวาดได้

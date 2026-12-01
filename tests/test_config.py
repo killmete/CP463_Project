@@ -26,6 +26,19 @@ def test_defaults_match_literature_review():
     assert cfg.distraction.short_window_s == 30.0
 
 
+# guided calibration: ค่าเริ่มต้นตามสเปค และโหมดเริ่มต้นเป็น auto
+def test_guided_calibration_defaults():
+    cfg = load_config()
+    c, y = cfg.calibration, cfg.yawn
+    assert c.mode == "auto" and c.duration_s == 5.0
+    assert (c.open_s, c.eyes_closed_s, c.mouth_open_s, c.settle_s) == (3.0, 2.5, 2.5, 0.5)
+    assert (c.max_step_attempts, c.max_closed_ratio, c.min_mouth_gain) == (2, 0.5, 0.25)
+    assert c.mouth_settle_s == 1.0
+    assert (y.mar_threshold, y.mar_open_fraction, y.mar_min, y.mar_max) == (0.35, 0.5, 0.25, 0.6)
+    for mode in ("auto", "guided", "passive"):
+        assert load_config(overrides={"calibration": {"mode": mode}}).calibration.mode == mode
+
+
 # ช่อง float รับ int ได้
 def test_ints_are_accepted_for_floats():
     cfg = load_config(overrides={"capture": {"fps": 25}})
@@ -89,6 +102,17 @@ def test_overrides_win_over_file(tmp_path: Path):
         ({"alerts": {"webhook_url": "ftp://x"}}, "webhook_url"),
         ({"alerts": {"sound": "on"}}, "expected bool"),
         ({"overlay": {"logic": 1}}, "expected bool"),
+        ({"calibration": {"mode": "fast"}}, "calibration.mode"),
+        ({"calibration": {"mode": None}}, "expected str"),
+        ({"calibration": {"settle_s": 2.5}}, "settle_s"),
+        ({"calibration": {"mouth_settle_s": 2.5}}, "mouth_settle_s < mouth_open_s"),
+        ({"calibration": {"open_s": 0}}, "open_s"),
+        ({"calibration": {"max_step_attempts": 0}}, "max_step_attempts"),
+        ({"calibration": {"max_closed_ratio": 1.0}}, "max_closed_ratio"),
+        ({"calibration": {"max_closed_ratio": 0}}, "max_closed_ratio"),
+        ({"calibration": {"min_mouth_gain": -0.1}}, "min_mouth_gain"),
+        ({"yawn": {"mar_open_fraction": 1.0}}, "mar_open_fraction"),
+        ({"yawn": {"mar_min": 0.7}}, "mar_min < yawn.mar_max"),
     ],
 )
 def test_invalid_config_raises(overrides, message):

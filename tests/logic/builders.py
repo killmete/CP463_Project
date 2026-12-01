@@ -58,6 +58,20 @@ class Seq:
     def calibrate(self, seconds: float = 5.5) -> Self:
         return self.hold(seconds)
 
+    # guided calibration 3 ขั้น: ลืมตา -> หลับตา -> อ้าปาก (แต่ละขั้นยาวกว่าเวลาขั้น margin วินาที)
+    def guided(
+        self, ear_open: float = EAR_OPEN, ear_closed: float = EAR_CLOSED,
+        mar_closed: float = MAR_CLOSED, mar_open: float = MAR_YAWN, margin: float = 0.1,
+        cfg: Config | None = None,
+    ) -> Self:  # fmt: skip
+        """Follow the three guided steps; each segment is `margin` longer than its step."""
+        c = (cfg or load_config()).calibration
+        eyes_open = {"ear_left": ear_open, "ear_right": ear_open}
+        self.hold(c.open_s + margin, **eyes_open, mar=mar_closed)
+        self.hold(c.eyes_closed_s + margin, ear_left=ear_closed, ear_right=ear_closed,
+                  mar=mar_closed)  # fmt: skip
+        return self.hold(c.mouth_open_s + margin, **eyes_open, mar=mar_open)
+
     # ตาเปิดตามปกติ
     def open(self, seconds: float) -> Self:
         return self.hold(seconds)

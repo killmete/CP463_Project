@@ -14,7 +14,8 @@ microsleep, a high PERCLOS, frequent yawning, head nodding) or inattention
   mouth openness (EAR, MAR) and head pose.
 - Time-based rules then decide. They follow the PERCLOS-P80 measure and the
   Euro NCAP driver-monitoring definitions, and are calibrated to each driver
-  over the first five seconds.
+  over the first five seconds. On request, while parked, a three-step guided
+  calibration also measures the driver's own closed-eye and open-mouth values.
 - A state machine turns the rules into driver states. An alert layer presents
   them as an on-screen banner and warning or alarm sounds, with cooldown and
   escalation.
@@ -162,18 +163,59 @@ Two options for low light:
 
 ### 3.2 Calibration
 
-During the first 5 s the driver looks ahead with eyes open. The system takes the
-median of these values:
+A fixed EAR threshold generalises poorly across people [M1], which is why we
+calibrate. Every later measurement is relative to the driver's baseline. There
+are two ways to get it.
+
+| When | Calibration | Detection meanwhile |
+|---|---|---|
+| Start-up (default) | passive, 5 s | only "face not visible" (no baseline yet) |
+| Key `c`, e.g. a new driver | passive, 5 s | all rules, on the old baseline |
+| Key `g`, **only while parked** | guided, three steps | only "face not visible" |
+
+**Passive calibration.** The driver looks ahead with eyes open for 5 s. The
+system takes the median of:
 - the open EAR of each eye;
 - the neutral head pitch, yaw and roll.
 
-Every later measurement is relative to this baseline. A fixed EAR threshold
-generalises poorly across people [M1], which is why we calibrate.
+If it fails, it is retried. After three failures the system falls back to an
+absolute EAR threshold and says so. A failed recalibration keeps the old
+baseline. Start-up is always passive, for cameras too, so an app that restarts
+while the car is moving never asks the driver to close their eyes. All results
+in Section 5 use passive calibration.
 
-If calibration fails, it is retried. After three failures the system falls back
-to an absolute EAR threshold and says so. Pressing `c` recalibrates for a new
-driver, and detection keeps running on the old baseline until the new one
-succeeds.
+**Guided calibration** (added after the evaluation, not yet measured on the
+datasets). Passive calibration only sees open eyes, so it has to *estimate* the
+closed-eye EAR and use one fixed MAR threshold for everyone. Section 6.3 shows
+the first assumption failing for one driver, and Section 6.4 suggests the second
+treats women's yawns worse. Guided calibration measures both. The banner leads
+the driver through three timed steps, with a progress bar:
+1. look ahead, eyes open, mouth closed (3 s): the passive values, plus the
+   closed-mouth MAR;
+2. "Parked only: close your eyes" (2.5 s): the closed-eye EAR of each eye;
+3. open the mouth wide (2.5 s): the open-mouth MAR.
+
+- A short, soft beep marks when to close the eyes and when to open them again,
+  because the driver cannot read the screen with their eyes shut.
+- The first 0.5 s of each step is ignored (1 s for step 3, which starts with
+  the eyes closed). A step passes only if valid data covers 70% of the rest *in
+  time*, so a stalled camera cannot pass it on a few frames.
+- A step that fails is asked again ("Again: ..."). If step 2 or 3 still fails,
+  only that step's values are dropped and the passive formula is used for them.
+  If step 1 fails, the old baseline is kept (at start-up, where there is none,
+  the absolute-threshold fallback is used).
+
+**Safety rules for guided calibration**
+- It asks the driver to close their eyes, and nothing can check that the car is
+  parked. So it never starts on its own: only on `g`, or with
+  `--calibration guided` at start-up.
+- The drowsiness rules are paused while it runs (about 8 s, up to about 19 s with
+  retries), so closing the eyes on request raises no false microsleep alert.
+  "Face not visible" still works.
+- `g` is accepted only while monitoring normally. During an alert, pausing the
+  rules would silence a real warning, so the request is refused with a message.
+- `g` needs sound, because the beep is the only cue to open the eyes.
+- Pressing `c` cancels it: monitoring resumes at once on the old baseline.
 
 ### 3.3 Detection rules
 
@@ -185,7 +227,7 @@ they behave the same at 15 and 30 FPS.
 | Microsleep | eyes closed ≥ 1.5 s | drowsy warning |
 | Sleep | eyes closed ≥ 3 s | drowsy alarm |
 | PERCLOS | share of the last 60 s with eyes P80-closed ≥ 0.15 / 0.25 | warning / alarm |
-| Yawning | ≥ 3 yawns in 5 min (mouth open above MAR 0.35 for ≥ 0.75 s) | drowsy warning |
+| Yawning | ≥ 3 yawns in 5 min (mouth open above MAR 0.35, or the driver's own threshold after guided calibration, for ≥ 0.75 s) | drowsy warning |
 | Head nod | head ≥ 15° below neutral for ≥ 1 s, eyes not clearly open | drowsy warning |
 | Long distraction | head turned > 30° or pitched > 25° off neutral for ≥ 3 s | distracted |
 | Short distraction | ≥ 10 s off-road within 30 s | distracted |
@@ -196,8 +238,23 @@ calibrated open EAR, and the two eyes are averaged. An eye is "closed" when:
 
 `EAR < closed + 0.2 × (open − closed)`
 
-Calibration only ever sees open eyes, so the closed-eye EAR is estimated as a
-fraction of the open one. This fraction was tuned to 0.2 in Section 5.
+Passive calibration only sees open eyes, so the closed-eye EAR is estimated as a
+fraction of the open one. This fraction was tuned to 0.2 in Section 5, which
+puts the cut-off at 0.36 × open.
+
+After guided calibration, `closed` is the driver's measured closed-eye EAR, with
+two bounds:
+- **Never below the passive estimate.** A deliberate, squeezed closure reads lower
+  than the drooping lids of a drowsy driver. Without this floor, a driver who
+  squeezes hard in step 2 would get a *lower* cut-off than passive and lose
+  closures that passive catches. So guided calibration can only make the rule
+  more sensitive.
+- **At most 0.5 × open.** A looser "closure" fails step 2. It would otherwise make
+  narrowed eyes (glancing down, smiling, glare) count as closed.
+
+The yawn threshold after guided calibration is halfway between the driver's
+closed and open MAR, kept within 0.25–0.6. Step 3 needs the mouth to open by at
+least 0.25 MAR, so a weak opening falls back to 0.35.
 
 **Signal handling**
 - Each sample counts for the time until the next one, so a dropped frame
@@ -218,6 +275,8 @@ The order of priority is:
 
 `DROWSY_ALARM` > `NO_FACE` > `DISTRACTED` > `DROWSY_WARNING` > `NORMAL`
 
+`CALIBRATING` is used at start-up and during a guided calibration.
+
 **Moving between states**
 - Escalation is immediate.
 - A state is left only after its cause has been clear for 1 s. This hysteresis
@@ -232,10 +291,14 @@ The order of priority is:
   (photosensitivity limit).
 - Short action messages, for example "Eyes closing - take a break" or "WAKE UP -
   pull over safely".
+- A grey bar while calibrating; during guided calibration it shows the current
+  step and a progress bar.
 
 **Sound**
 - Generated in code: a two-beep chime for warnings, and an alternating
   two-tone alarm.
+- A short, soft beep during guided calibration. It never cuts off a warning or
+  alarm that is still playing; it waits until that sound ends.
 - Played on a worker thread so the frame loop never blocks.
 - With no audio device, the alerts stay visual and a "SOUND OFF" tag is shown.
 
@@ -259,18 +322,22 @@ sequence.
 - **Thresholds:** all of them live in one YAML file,
   `src/drowsiness/default_config.yaml`. A user YAML can override it.
 - **Command line:** `python -m drowsiness --source 0` uses a webcam, and a video
-  file path is also accepted. Other flags give a feature log, a muted mode and
-  a mode without the debug overlay.
-- **Tests:** 325 automated tests (pytest) cover:
+  file path is also accepted. Other flags give a feature log, a muted mode, a
+  mode without the debug overlay, and `--calibration guided` for guided
+  calibration at start-up. Keys in the video window: `q` or Esc quits, `c`
+  recalibrates (passive), `g` starts guided calibration (parked only).
+- **Tests:** 425 automated tests (pytest) cover:
   - feature geometry;
   - every rule's timing boundaries;
-  - signal dropouts, calibration and recalibration;
+  - signal dropouts, calibration and recalibration, including every guided
+    step's fallback, its safety bounds, and pressing `g` or `c` at any point;
   - the alert policy;
   - the evaluation metrics.
 - **CI:** the tests and the ruff linter run on Ubuntu and Windows with Python
   3.11 and 3.13 (GitHub Actions).
 - **Manual check:** live webcam runs confirmed the banner and both sounds fire as
-  intended.
+  intended, and that guided calibration completes all three steps on `g` and
+  refuses `g` during an active warning.
 - **Privacy:** no datasets, face recordings or model weights are in the
   repository.
 
@@ -548,10 +615,16 @@ only.
   measure 0.10–0.20 × open, well below the cut-off.
 - **Without that driver,** 9 of 11 test closures are caught (82%), the same as on
   tune (80%).
-- **What would fix it:** a landmark geometry rule cannot see this closure. The
-  fixed-threshold baseline happens to catch it (0.45 × 0.27 ≈ 0.12 < 0.21), but
-  over-fires on everyone else (Section 5.5). An appearance-based eye-state CNN
-  is the planned fix (Section 7).
+- **What would fix it:** with passive calibration, a landmark geometry rule cannot
+  see this closure. The fixed-threshold baseline happens to catch it (0.45 × 0.27
+  ≈ 0.12 < 0.21), but over-fires on everyone else (Section 5.5).
+  - **Guided calibration** (Section 3.2) targets exactly this case. It measures
+    the driver's own closed-eye EAR, so a driver whose closed eyes read 0.45 ×
+    open gets a cut-off of about 0.56 × open, and only that driver. It is not
+    evaluated here: the dataset clips contain no guided steps, and a driver's
+    deliberate closure may read differently from a drowsy one.
+  - An appearance-based eye-state CNN remains the planned general fix
+    (Section 7).
 
 **Missed yawns (NTHU-DDD and DMD labels)**
 
@@ -600,6 +673,9 @@ groups are small.
   just overlap, so the difference is plausibly real.
 - **A possible cause:** MAR is a ratio of mouth height to width, so drivers who
   yawn with a narrower opening reach the threshold less often.
+- **A possible mitigation:** guided calibration (Section 3.2) sets each driver's
+  yawn threshold from their own mouth opening instead of one fixed 0.35. It has
+  not been measured on YawDD, so whether it closes the gap is still open.
 - **Eyewear:** it doesn't affect yawn detection.
 - **Eye-closure rules:** these are hurt by sunglasses. NTHU-DDD sunglasses clips
   score 0.50 drowsy-frame F1, against 0.62–0.71 for the other conditions
@@ -654,6 +730,10 @@ Both gaps are mostly *distribution shift*, not overfitting of thresholds:
   with different cameras.
 - **No visible-light night recordings were tested.** NTHU-DDD covers night only
   with active-IR video.
+- **Guided calibration is not evaluated.** Its bounds (closed EAR at most 0.5 ×
+  open, a mouth gain of at least 0.25 MAR, a yawn threshold within 0.25–0.6) are
+  starting points. Nothing can check that the car is parked when `g` is pressed;
+  the design only limits the damage (Section 3.2).
 - **Unchecked literature figures:** every figure used in this report was checked
   against its original source. A few numbers in the literature review that the
   report doesn't use are still unchecked (see its Section 7).
@@ -662,7 +742,7 @@ Both gaps are mostly *distribution shift*, not overfitting of thresholds:
 
 **What we delivered:** a complete, real-time, CPU-only driver monitoring system:
 - landmark perception;
-- per-driver calibration;
+- per-driver calibration: passive at start-up, and guided on request while parked;
 - time-based rules based on PERCLOS and Euro NCAP;
 - a state machine with hysteresis;
 - driver alerts with escalation;
@@ -680,7 +760,10 @@ Both gaps are mostly *distribution shift*, not overfitting of thresholds:
 
 **Next steps, in order of expected value:**
 1. Record our own scripted clips (webcam, low light, glasses), to measure false
-   alarms in our real setup.
+   alarms in our real setup. Include a guided calibration at the start of each,
+   to measure it on real drivers. Before that, simulate it on the labelled
+   clips: estimate each driver's closed EAR and open MAR from their early
+   labelled closures and yawns, and score the rest (DMD subject 29, YawDD by sex).
 2. Add iris-based gaze to the distraction rule. Also use it to stop closure
    and nod rules firing while the driver looks down at the radio or a phone,
    the main source of false alarms (Section 6.3).

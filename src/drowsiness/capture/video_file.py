@@ -13,14 +13,17 @@ from drowsiness.types import FramePacket
 
 log = logging.getLogger(__name__)
 
-# Containers sometimes report a time base (e.g. 1000 or 90000) instead of a frame rate,
-# or nothing. Timestamps drive the timing rules, so refuse to guess outside this range.
-# fps ที่ยอมรับได้ 1-240: บางไฟล์รายงานค่าแปลก (1000, 90000) เวลาทั้งระบบจะผิด
+# ขอบเขต FPS ที่สมเหตุสมผล (1–240 FPS)
+# ไฟล์วิดีโอบาง Container รายงานค่า Time base แปลกๆ (เช่น 1000 หรือ 90000) แทน FPS จริง
+# ซึ่งจะทำให้การจับเวลากฎง่วงนอนผิดทั้งหมด ระบบจึงปฏิเสธแทนที่จะเดา
 MIN_PLAUSIBLE_FPS = 1.0
 MAX_PLAUSIBLE_FPS = 240.0
 
 
-# เล่นไฟล์วิดีโอ: อ่านทุกเฟรมตามลำดับ ไม่ใช้ thread ไม่ทิ้งเฟรม
+# =============================================================================
+# ตัวอ่านไฟล์วิดีโอ: อ่านครบทุกเฟรมตามลำดับ (ไม่แยก thread, ไม่ทิ้งเฟรมเก่า)
+# จุดเด่น: คำนวณเวลาจาก index / fps ทำให้รันทดสอบซ้ำกี่รอบก็ได้ผลลัพธ์เดิม 100%
+# =============================================================================
 class VideoFileSource(FrameSource):
     """Reads every frame in order (no dropping). timestamp = index / fps.
 
@@ -29,19 +32,26 @@ class VideoFileSource(FrameSource):
     """
 
     def __init__(self, path: str | Path, fps_override: float | None = None) -> None:
+        # Input: path ของไฟล์วิดีโอ, และ fps_override (ถ้าต้องการบังคับค่า FPS เอง)
         self.path = Path(path)
         self._fps_override = fps_override
         self._fps: float | None = None
         self._cap: cv2.VideoCapture | None = None
-        self._index = 0
+        self._index = 0  # ตัวนับลำดับเฟรมที่อ่านไปแล้ว (เริ่มจาก 0)
 
-    # เปิดไฟล์และหา fps: ใช้ fps_override ถ้ามี ไม่งั้นอ่านจากไฟล์แล้วตรวจว่าสมเหตุสมผล
+    # -------------------------------------------------------------------------
+    # เปิดไฟล์วิดีโอและตรวจสอบค่า FPS
+    # - Output: None (หรือโยน FileNotFoundError / OSError ถ้าเปิดไม่ได้หรือ FPS เพี้ยน)
+    # -------------------------------------------------------------------------
     def open(self) -> None:
+        # 1) เช็คว่ามีไฟล์อยู่จริงและ OpenCV เปิดอ่านได้
         if not self.path.is_file():
             raise FileNotFoundError(f"video file not found: {self.path}")
         cap = cv2.VideoCapture(str(self.path))
         if not cap.isOpened():
             raise OSError(f"cannot open video file: {self.path}")
+
+        # 2) หาค่า FPS: ถ้าผู้ใช้ระบุ fps_override มาให้ใช้เลย ไม่งั้นอ่านจากหัวไฟล์แล้วเช็คช่วง
         if self._fps_override is not None:
             fps = self._fps_override
         else:
@@ -52,26 +62,35 @@ class VideoFileSource(FrameSource):
                     f"{self.path} reports {fps:g} fps, outside {MIN_PLAUSIBLE_FPS:g}-"
                     f"{MAX_PLAUSIBLE_FPS:g}; set capture.fps_override to the real frame rate"
                 )
+
         log.info("video %s: %.2f fps%s", self.path, fps, " (override)" * bool(self._fps_override))
         self._cap = cap
         self._fps = fps
         self._index = 0
 
-    # อ่านเฟรมถัดไป: timestamp = index / fps (เช่นเฟรม 30 ที่ 30 fps = 1.0 วินาที)
-    # ไม่ขึ้นกับความเร็วเครื่อง รันซ้ำได้ผลเท่าเดิมทุกครั้ง (deterministic)
+    # -------------------------------------------------------------------------
+    # อ่านภาพถัดไปทีละเฟรม
+    # - Output: FramePacket(image, timestamp, index, grabbed_at) หรือ None เมื่อจบคลิป
+    # -------------------------------------------------------------------------
     def read(self) -> FramePacket | None:
         if self._cap is None:
             raise RuntimeError("source is not open")
+
         ok, image = self._cap.read()
-        # เวลาจริง ใช้วัด latency เท่านั้น ไม่ใช้ในการตัดสิน
+        # grabbed_at = เวลาจริงของเครื่อง เอาไว้วัด Latency ของโปรแกรมเท่านั้น (ไม่ใช้คิดกฎ)
         grabbed_at = time.perf_counter()
         if not ok:
-            return None
+            return None  # อ่านครบจนจบไฟล์วิดีโอแล้ว
+
         index = self._index
         self._index += 1
+        # timestamp = index / fps (เช่น เฟรมที่ 30 ที่ 30 fps = 1.0 วินาที)
+        # ทำให้เวลาคงที่ (deterministic) ไม่ว่าเครื่องจะรันเร็วหรือช้ากว่าความเร็วคลิป
         return FramePacket(image, index / self._fps, index, grabbed_at)
 
-    # ปล่อยไฟล์ (เรียกซ้ำได้ปลอดภัย)
+    # -------------------------------------------------------------------------
+    # ปิดไฟล์วิดีโอและคืนทรัพยากร (เรียกซ้ำได้ปลอดภัย)
+    # -------------------------------------------------------------------------
     def close(self) -> None:
         if self._cap is not None:
             self._cap.release()

@@ -22,6 +22,8 @@ import yaml
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "default_config.yaml"
 
 CAMERA_BACKENDS = ("auto", "msmf", "dshow", "any")
+# auto: app.py picks guided for a live camera, passive for a video file
+CALIBRATION_MODES = ("auto", "guided", "passive")
 
 
 # config ผิด (key ผิด, ขาด, type ผิด, ค่าไม่สมเหตุสมผล)
@@ -55,10 +57,19 @@ class RuntimeConfig:
 
 @dataclass(frozen=True, slots=True)
 class CalibrationConfig:
+    mode: str
     duration_s: float
     min_valid_frames_ratio: float
     max_attempts: int
     min_open_ear: float
+    open_s: float
+    eyes_closed_s: float
+    mouth_open_s: float
+    settle_s: float
+    mouth_settle_s: float
+    max_step_attempts: int
+    max_closed_ratio: float
+    min_mouth_gain: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +92,9 @@ class PerclosConfig:
 @dataclass(frozen=True, slots=True)
 class YawnConfig:
     mar_threshold: float
+    mar_open_fraction: float
+    mar_min: float
+    mar_max: float
     min_duration_s: float
     count_window_s: float
     warning_count: int
@@ -282,6 +296,21 @@ def _check_semantics(config: Config) -> None:
         raise ConfigError(f"config.capture.backend: must be one of {CAMERA_BACKENDS}")
     if config.runtime.log_level not in LOG_LEVELS:
         raise ConfigError(f"config.runtime.log_level: must be one of {LOG_LEVELS}")
+    c = config.calibration
+    if c.mode not in CALIBRATION_MODES:
+        raise ConfigError(f"config.calibration.mode: must be one of {CALIBRATION_MODES}")
+    if not c.settle_s < min(c.open_s, c.eyes_closed_s):
+        raise ConfigError("config: expected calibration.settle_s < open_s and eyes_closed_s")
+    if not c.mouth_settle_s < c.mouth_open_s:
+        raise ConfigError("config: expected calibration.mouth_settle_s < mouth_open_s")
+    for where, value in [
+        ("calibration.max_closed_ratio", c.max_closed_ratio),
+        ("yawn.mar_open_fraction", config.yawn.mar_open_fraction),
+    ]:
+        if not value < 1:
+            raise ConfigError(f"config.{where}: must be in (0, 1), got {value!r}")
+    if not config.yawn.mar_min < config.yawn.mar_max:
+        raise ConfigError("config: expected yawn.mar_min < yawn.mar_max")
     p = config.perception
     for where, value in [
         ("eyes.closed_ratio", config.eyes.closed_ratio),
