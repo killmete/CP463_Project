@@ -9,7 +9,7 @@ import pytest
 from conftest import ClipSpec
 from drowsiness import app as app_module
 from drowsiness.alerts import AlertManager, LogSink
-from drowsiness.app import FpsMeter, main, run_loop
+from drowsiness.app import FpsMeter, main, resolve_calibration_mode, run_loop, start_guided
 from drowsiness.capture import CameraError, FrameSource, VideoFileSource
 from drowsiness.config import load_config
 from drowsiness.feature_log import FeatureCsvWriter, read_feature_csv
@@ -242,6 +242,79 @@ def test_main_builds_alerts_with_perception_and_respects_mute(monkeypatch, synth
     (cfg,) = built
     assert cfg.alerts.sound is False
     assert (cfg.overlay.landmarks, cfg.overlay.values, cfg.overlay.logic) == (False,) * 3
+
+
+# calibration.mode auto -> passive เสมอ (แอปอาจรีสตาร์ทระหว่างขับ); ค่าที่ระบุเองไม่ถูกเปลี่ยน
+def test_auto_calibration_mode_is_passive():
+    cfg = load_config()
+    assert cfg.calibration.mode == "auto"
+    assert resolve_calibration_mode(cfg).calibration.mode == "passive"
+    for mode in ("passive", "guided"):
+        explicit = load_config(overrides={"calibration": {"mode": mode}})
+        assert resolve_calibration_mode(explicit) is explicit
+
+
+# กล้องสด + --calibration guided + --mute -> passive (ไม่มีบี๊บบอกให้ลืมตา); ไฟล์วิดีโอคง guided
+@pytest.mark.parametrize("source, expected", [(0, "passive"), ("clip.mp4", "guided")])
+def test_guided_without_sound_on_camera_falls_back_to_passive(caplog, source, expected):
+    cfg = load_config(
+        overrides={
+            "capture": {"source": source},
+            "calibration": {"mode": "guided"},
+            "alerts": {"sound": False},
+        }
+    )
+    assert resolve_calibration_mode(cfg).calibration.mode == expected
+    assert ("needs sound" in caplog.text) is (expected == "passive")
+
+
+# ปุ่ม g: ต้องมีเสียง ไม่งั้นไม่เริ่ม guided (บี๊บคือสัญญาณให้ลืมตา)
+class _Monitor:
+    def __init__(self):
+        self.calls = 0
+
+    def recalibrate_guided(self):
+        self.calls += 1
+        return True
+
+
+class _Alerts:
+    def __init__(self, sound: bool):
+        self.sound_available = sound
+
+
+@pytest.mark.parametrize("alerts, started", [(_Alerts(True), True), (_Alerts(False), False),
+                                             (None, False)])  # fmt: skip
+def test_g_key_needs_sound(alerts, started, caplog):
+    monitor = _Monitor()
+    assert start_guided(monitor, alerts) is started
+    assert monitor.calls == int(started)
+    assert ("needs sound" in caplog.text) is not started
+
+
+# --calibration ทับ config; ไม่ใส่ -> ไฟล์วิดีโอได้ passive
+@pytest.mark.parametrize("flag, expected", [([], "passive"), (["--calibration", "guided"],
+                                            "guided")])  # fmt: skip
+def test_calibration_flag_reaches_the_monitor(monkeypatch, synthetic_clip, flag, expected):
+    cfg_preprocess = load_config().preprocess
+    monkeypatch.setattr(
+        app_module, "build_perception", lambda cfg: Perception(NeverFace(), cfg_preprocess)
+    )
+    seen = []
+    real_monitor = app_module.DriverMonitor
+
+    def spy(cfg):
+        seen.append(cfg.calibration.mode)
+        return real_monitor(cfg)
+
+    monkeypatch.setattr(app_module, "DriverMonitor", spy)
+    assert main(["--source", str(synthetic_clip), "--no-display", *flag]) == 0
+    assert seen == [expected]
+
+
+def test_calibration_flag_rejects_unknown_modes(capsys):
+    with pytest.raises(SystemExit):
+        main(["--calibration", "magic"])
 
 
 # --no-perception ไม่มี alerts

@@ -11,7 +11,13 @@ import dataclasses
 import pytest
 
 from drowsiness.alerts import AlertManager, SoundCue
-from drowsiness.alerts.messages import CALIBRATING, ESCALATED, MAX_CHARS, MESSAGES
+from drowsiness.alerts.messages import (
+    CALIBRATING,
+    CALIBRATION_STEPS,
+    ESCALATED,
+    MAX_CHARS,
+    MESSAGES,
+)
 from drowsiness.config import load_config
 from drowsiness.logic import REASON_STATE, REASONS
 from drowsiness.types import AlertEvent, AlertLevel, DriverState, LogicOutput
@@ -200,9 +206,72 @@ def test_unknown_reason_gets_a_generic_message():
 
 # ทุกเหตุผลมีข้อความสั้น เป็น ASCII (OpenCV วาดภาษาไทยไม่ได้)
 def test_every_reason_has_a_short_ascii_message():
-    texts = [*MESSAGES.values(), ESCALATED, CALIBRATING]
+    texts = [*MESSAGES.values(), ESCALATED, CALIBRATING, *CALIBRATION_STEPS.values()]
     assert set(REASONS) <= set(MESSAGES)
     assert all(len(t) <= MAX_CHARS and t.isascii() for t in texts)
+    assert {k for k in CALIBRATION_STEPS} == {(s, r) for s in (1, 2, 3) for r in (False, True)}
+
+
+def _step(step: int, retry: bool = False, progress: float = 0.5) -> dict[str, float]:
+    return {"calibrating": 1.0, "calibration_step": float(step),
+            "calibration_retry": float(retry), "calibration_progress": progress}  # fmt: skip
+
+
+# guided calibration: banner บอกขั้นตอน (และตอนลองซ้ำ) พร้อม progress
+def test_guided_steps_show_their_messages_and_progress():
+    d = Driver().hold(0.2, S.CALIBRATING, metrics=_step(1, progress=0.25))
+    d.hold(0.2, S.CALIBRATING, metrics=_step(1, retry=True))
+    d.hold(0.2, S.CALIBRATING, metrics=_step(2))
+    d.hold(0.2, S.CALIBRATING, metrics=_step(2, retry=True))
+    d.hold(0.2, S.CALIBRATING, metrics=_step(3))
+    d.hold(0.2, S.CALIBRATING, metrics=_step(3, retry=True))
+    shown = [x.message for x in d.decisions[::2]]
+    assert shown == [CALIBRATION_STEPS[(s, r)] for s in (1, 2, 3) for r in (False, True)]
+    assert d.decisions[0].progress == 0.25
+    # passive calibration: the old text, no progress bar
+    p = Driver().hold(0.5, S.CALIBRATING, metrics={"calibrating": 1.0})
+    assert {(x.message, x.progress) for x in p.decisions} == {(CALIBRATING, None)}
+
+
+# บี๊บ CUE ตอนเข้าและออกจากขั้นหลับตา (รวมถึงตอน calibrate จบจากขั้น 2)
+def test_cue_on_entering_and_leaving_the_eyes_closed_step():
+    d = Driver().hold(1, S.CALIBRATING, metrics=_step(1)).hold(1, S.CALIBRATING, metrics=_step(2))
+    d.hold(1, S.CALIBRATING, metrics=_step(3)).hold(1, S.NORMAL)
+    assert d.sounds() == [(1.0, SoundCue.CUE), (2.0, SoundCue.CUE)]
+    e = Driver().hold(1, S.CALIBRATING, metrics=_step(2)).hold(1, S.NORMAL)
+    assert e.sounds() == [(0.0, SoundCue.CUE), (1.0, SoundCue.CUE)]
+    assert not any(x.sounded for x in d.decisions + e.decisions)  # not an alert sound
+
+
+# เสียงเตือนจริงในเฟรมเดียวกันสำคัญกว่า CUE แต่ CUE ไม่หาย: เล่นในเฟรมถัดไปที่ว่าง
+def test_cue_waits_for_a_frame_without_an_alert_sound():
+    d = Driver().hold(1, S.CALIBRATING, metrics=_step(1))
+    d.hold(1, S.NO_FACE, "no_face", metrics=_step(2))  # warning sounds on that same frame
+    assert d.sounds() == [(1.0, SoundCue.WARNING), (1.1, SoundCue.CUE)]
+
+
+# ลองหลับตาซ้ำ: บี๊บบอก เพราะคนขับหลับตาอยู่ มองไม่เห็นข้อความ "Again"
+def test_cue_when_the_eyes_closed_step_retries():
+    d = Driver().hold(1, S.CALIBRATING, metrics=_step(1)).hold(1, S.CALIBRATING, metrics=_step(2))
+    d.hold(1, S.CALIBRATING, metrics=_step(2, retry=True)).hold(1, S.CALIBRATING, metrics=_step(3))
+    assert d.sounds() == [(1.0, SoundCue.CUE), (2.0, SoundCue.CUE), (3.0, SoundCue.CUE)]
+
+
+# ปุ่ม g: เข้า guided ไม่มี toast (แถบ calibrating บอกแล้ว) แต่ปฏิเสธ/ยกเลิก มี toast
+@pytest.mark.parametrize(
+    "reason, toast",
+    [("guided_calibration", None), ("guided_unavailable", MESSAGES["guided_unavailable"]),
+     ("guided_cancelled", MESSAGES["guided_cancelled"])],
+)  # fmt: skip
+def test_guided_key_events_toasts(reason, toast):
+    info = AlertEvent(0.0, S.NORMAL, reason, AlertLevel.INFO, {})
+    d = Driver().hold(0.1, S.NORMAL).hold(1, S.NORMAL, events=(info,))
+    assert d.decisions[1].toast == toast and d.sounds() == []
+
+
+# ข้อความขั้นที่ 2 ย้ำว่าต้องจอดรถ
+def test_eyes_closed_step_says_parked_only():
+    assert "Parked" in CALIBRATION_STEPS[(2, False)]
 
 
 # input เดิมได้ผลเดิม (deterministic)

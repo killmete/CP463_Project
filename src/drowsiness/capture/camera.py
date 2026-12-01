@@ -21,20 +21,19 @@ from drowsiness.types import FramePacket
 
 log = logging.getLogger(__name__)
 
-# ชื่อ backend -> ค่าคงที่ของ OpenCV (MSMF/DSHOW ใช้บน Windows)
+# แปลงชื่อ backend ใน config -> ค่าคงที่ของ OpenCV (msmf / dshow สำหรับ Windows)
 _BACKENDS = {"msmf": cv2.CAP_MSMF, "dshow": cv2.CAP_DSHOW, "any": cv2.CAP_ANY}
-# อ่านพลาดชั่วคราว: รอ 5 ms แล้วลองใหม่
-_RETRY_SLEEP_S = 0.005
-# ตอนปิด รอ thread หยุดได้สูงสุด 2 วินาที
-_JOIN_TIMEOUT_S = 2.0
+_RETRY_SLEEP_S = 0.005  # พัก 5 ms ก่อนลองอ่านใหม่ เมื่อกล้องกระตุกชั่วคราว
+_JOIN_TIMEOUT_S = 2.0  # รอให้ background thread ปิดตัวสูงสุด 2 วินาที
 
 
-# error ของกล้อง สืบจาก OSError เพื่อให้ main จับรวมแล้วจบด้วย exit code 1
+# Error เฉพาะของกล้อง สืบจาก OSError เพื่อแยกชัดเจนว่ากล้องพัง/หลุด ไม่ใช่จบคลิปปกติ
 class CameraError(OSError):
     """The camera could not be opened, or stopped delivering frames."""
 
 
-# ลำดับ backend ที่จะลอง: "auto" บน Windows ลอง msmf ก่อน แล้วค่อย dshow
+# คืนลำดับชื่อ backend ที่จะลองเปิดกล้อง (Input: ชื่อ backend -> Output: list ชื่อ)
+# ถ้าเป็น "auto" บน Windows จะลอง msmf ก่อน แล้วค่อย fallback ไป dshow
 def backend_order(backend: str) -> list[str]:
     """Backends to try, in order. 'auto' tries MSMF then DSHOW on Windows."""
     if backend != "auto":
@@ -42,7 +41,16 @@ def backend_order(backend: str) -> list[str]:
     return ["msmf", "dshow"] if sys.platform == "win32" else ["any"]
 
 
-# กล้องสด: มี thread แยกคอยอ่านภาพ และเก็บไว้แค่ภาพล่าสุดภาพเดียว
+# =============================================================================
+# ตัวอ่านกล้องสดแบบ Real-time (ใช้ 2 Threads แบบ Producer-Consumer)
+# - Background Thread (_grab_loop): ดึงภาพตลอดเวลา เก็บไว้แค่ "ภาพล่าสุดภาพเดียว"
+# - Main Thread (read)            : หลับรอจนมีภาพใหม่ แล้วหยิบภาพล่าสุดไปประมวลผล
+#
+# ข้อดี 3 อย่างของการออกแบบนี้:
+#   1. ไม่มีดีเลย์สะสม (Zero Queue Latency) เพราะภาพเก่าที่ประมวลผลไม่ทันจะถูกทิ้งทันที
+#   2. ไม่ Crash ตอนปิดกล้อง เพราะมีแค่ Background Thread ที่อ่านและปล่อยตัวกล้อง (cap)
+#   3. แยก "กล้องหลุด/พัง" (โยน CameraError) ออกจาก "ปิดกล้องปกติ" (คืน None)
+# =============================================================================
 class CameraSource(FrameSource):
     def __init__(
         self,
@@ -54,6 +62,7 @@ class CameraSource(FrameSource):
         buffer_size: int = 1,
         read_timeout_s: float = 1.0,
     ) -> None:
+        # --- ค่าตั้งต้นของกล้อง ---
         self.index = index
         self.backend = backend
         self.width = width
@@ -62,26 +71,28 @@ class CameraSource(FrameSource):
         self.buffer_size = buffer_size
         self.read_timeout_s = read_timeout_s
 
-        # ---- สถานะภายใน ----
-        # _stop = ธงสั่งหยุด thread, _cond = lock + ปลุกคนที่รอภาพ
-        # _latest_seq = เลขภาพล่าสุดที่ grab, _read_seq = เลขภาพล่าสุดที่ส่งให้ read() แล้ว
+        # --- ตัวแปรประสานงานระหว่าง Background Thread กับ Main Thread ---
         self.backend_used: str | None = None
         self._fps: float | None = None
         self._thread: threading.Thread | None = None
-        self._stop = threading.Event()
-        self._cond = threading.Condition()
-        self._latest: tuple[np.ndarray, float] | None = None
-        self._latest_seq = -1  # sequence number of the newest grabbed frame
-        self._read_seq = -1  # sequence number of the last frame handed to read()
-        self._ended = False
-        self._error: str | None = None
-        self._dropped = 0
+        self._stop = threading.Event()  # ธงสัญญาณสั่งหยุด Background Thread
+        self._cond = threading.Condition()  # Lock + ตัวปลุก Main Thread เมื่อมีภาพใหม่
+        self._latest: tuple[np.ndarray, float] | None = None  # เก็บ (ภาพล่าสุด, เวลา)
+        self._latest_seq = -1  # เลขลำดับของภาพล่าสุดที่กล้องจับได้
+        self._read_seq = -1  # เลขลำดับของภาพล่าสุดที่ Main Thread หยิบไปใช้แล้ว
+        self._ended = False  # True เมื่อ Background Thread จบการทำงานแล้ว
+        self._error: str | None = None  # เก็บข้อความ Error ถ้ากล้องหลุดหรือพังกลางทาง
+        self._dropped = 0  # นับจำนวนภาพเก่าที่ถูกเขียนทับก่อนจะมีคนมารับไปใช้
 
-    # เปิดกล้อง: ลองทีละ backend จนสำเร็จ แล้วเริ่ม thread grabber
+    # -------------------------------------------------------------------------
+    # เปิดกล้องและเริ่ม Background Thread
+    # - Output: None (หรือโยน CameraError ถ้าเปิดไม่ได้เลยทุก backend)
+    # -------------------------------------------------------------------------
     def open(self) -> None:
         if self._thread is not None:
             raise RuntimeError("camera source is already open (or its grabber is still stopping)")
-        # for ... else: ส่วน else ทำงานเมื่อวนครบโดยไม่ break = เปิดไม่ได้เลย
+
+        # ลองเปิดกล้องทีละ backend ตามลำดับ (ถ้าวนครบแล้วไม่ break = เปิดไม่ได้เลย)
         for name in backend_order(self.backend):
             cap = self._try_open(name)
             if cap is not None:
@@ -90,7 +101,7 @@ class CameraSource(FrameSource):
         else:
             raise CameraError(f"cannot open camera {self.index} (backend={self.backend})")
 
-        # อ่านขนาดและ fps ที่กล้องให้จริง (อาจไม่ตรงที่ขอ)
+        # อ่านค่าความละเอียดและ FPS ที่กล้องจ่ายได้จริง (บางรุ่นอาจไม่ตรงตามที่ขอ)
         actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         self._fps = cap.get(cv2.CAP_PROP_FPS) or self.requested_fps
@@ -103,29 +114,38 @@ class CameraSource(FrameSource):
             self._fps,
         )
 
-        # รีเซ็ตสถานะทั้งหมด (เผื่อเปิดใหม่หลังปิด)
+        # รีเซ็ตสถานะทั้งหมดให้สะอาดก่อนเริ่มเธรด (รองรับกรณีเปิดใหม่หลังปิด)
         self._stop.clear()
         self._latest, self._latest_seq, self._read_seq = None, -1, -1
         self._ended, self._error, self._dropped = False, None, 0
-        # thread แบบ daemon: โปรแกรมปิดได้แม้ thread ค้าง; thread เป็นเจ้าของ cap คนเดียว
+
+        # แตก Background Thread (daemon=True เพื่อให้โปรแกรมปิดได้แม้ driver ค้าง)
+        # ส่ง `cap` เข้าไปให้เธรดนี้ถือครองและดูแลแต่เพียงผู้เดียว
         self._thread = threading.Thread(
             target=self._grab_loop, args=(cap,), name="camera-grabber", daemon=True
         )
         self._thread.start()
 
-    # ลองเปิดกล้องด้วย backend เดียว คืน None ถ้าไม่สำเร็จ
+    # -------------------------------------------------------------------------
+    # ทดลองเปิดกล้องด้วย backend ที่ระบุ 1 ตัว
+    # - Input : name (ชื่อ backend เช่น "msmf", "dshow")
+    # - Output: cv2.VideoCapture ที่พร้อมใช้งาน หรือ None ถ้าเปิดไม่สำเร็จ/ได้ภาพเปล่า
+    # -------------------------------------------------------------------------
     def _try_open(self, name: str) -> cv2.VideoCapture | None:
         cap = cv2.VideoCapture(self.index, _BACKENDS[name])
         if not cap.isOpened():
             log.info("camera %d: backend %s failed to open", self.index, name)
             cap.release()
             return None
-        # ขอขนาด, fps และ buffer เล็ก (1) เพื่อไม่ให้มีภาพเก่าค้างใน driver
+
+        # ตั้งค่าขนาดภาพ, FPS และลด buffer ของ driver เหลือ 1 เพื่อไม่ให้ภาพเก่าค้าง
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
         cap.set(cv2.CAP_PROP_FPS, self.requested_fps)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, self.buffer_size)
-        # Some Windows backends open but only return empty frames; check one.
+
+        # Smoke test: ลองดึงภาพจริง 1 เฟรมทันที
+        # เพราะบน Windows บาง backend เปิดติด (isOpened=True) แต่ส่งภาพเปล่ากลับมา
         ok, frame = cap.read()
         if not ok or frame is None or frame.size == 0:
             log.info("camera %d: backend %s returned no frame", self.index, name)
@@ -133,9 +153,12 @@ class CameraSource(FrameSource):
             return None
         return cap
 
-    # ทำงานใน thread แยก: อ่านภาพจากกล้องวนไปเรื่อยๆ เก็บแค่ภาพล่าสุด
+    # -------------------------------------------------------------------------
+    # ลูปทำงานใน Background Thread (Producer): ดึงภาพตลอดเวลา เก็บแค่ภาพล่าสุด
+    # - Input: cap (cv2.VideoCapture ที่เธรดนี้เป็นเจ้าของคนเดียว)
+    # -------------------------------------------------------------------------
     def _grab_loop(self, cap: cv2.VideoCapture) -> None:
-        # เวลาที่อ่านภาพสำเร็จล่าสุด ใช้ตรวจว่ากล้องหายนานเกินไหม
+        # จำเวลาล่าสุดที่ได้ภาพสมบูรณ์ เอาไว้เช็คว่ากล้องขาดการติดต่อเกิน timeout หรือยัง
         last_good = time.perf_counter()
         try:
             while not self._stop.is_set():
@@ -144,35 +167,43 @@ class CameraSource(FrameSource):
                 except cv2.error as e:
                     self._error = f"camera {self.index} read failed: {e}"
                     break
-                # Time the frame was handed to us after decode (excludes sensor/driver delay).
+
+                # จับเวลาทันทีหลังถอดรหัสภาพเสร็จ (ใช้เป็น timestamp ของกล้องสด)
                 grabbed_at = time.perf_counter()
-                # อ่านไม่ได้: ถ้านานเกิน read_timeout_s = กล้องหลุด (ตั้ง _error แล้วออก)
-                # ถ้ายังไม่นาน ถือว่ากระตุกชั่วคราว รอแล้วลองใหม่
+
+                # แยก "อาการกระตุกชั่วคราว" ออกจาก "กล้องหลุดจริง"
                 if not ok or frame is None:
                     if grabbed_at - last_good > self.read_timeout_s:
+                        # ไม่ได้ภาพเกิน timeout -> ถือว่ากล้องหลุด บันทึก error แล้วหยุดลูป
                         self._error = (
                             f"camera {self.index} gave no frame for {self.read_timeout_s:.1f} s"
                         )
                         break
-                    time.sleep(_RETRY_SLEEP_S)  # brief glitch: back off and retry
+                    time.sleep(_RETRY_SLEEP_S)  # กระตุกสั้นๆ -> พัก 5 ms แล้วลองอ่านใหม่
                     continue
+
                 last_good = grabbed_at
-                # ส่วนที่ต้องล็อก: ถ้าภาพก่อนหน้ายังไม่มีใครอ่าน = ถูกทิ้ง (นับ dropped)
-                # แล้วเก็บภาพใหม่ทับ เพิ่มเลขลำดับ และปลุก read() ที่กำลังรอ
+
+                # --- ส่วน Critical Section (ล็อกก่อนแก้ข้อมูลที่ใช้ร่วมกัน) ---
                 with self._cond:
+                    # ถ้าภาพก่อนหน้ายังไม่มีใครมารับไป (_latest_seq > _read_seq) = ถูกทิ้ง
                     if self._latest_seq > self._read_seq:
-                        self._dropped += 1  # previous frame was never read
+                        self._dropped += 1
+                    # เขียนทับเก็บเฉพาะภาพล่าสุด + เพิ่มเลขลำดับ + ปลุก Main Thread ที่รออยู่
                     self._latest = (frame, grabbed_at)
                     self._latest_seq += 1
                     self._cond.notify_all()
-        # จบ thread เสมอ: ปล่อยกล้อง ตั้ง _ended แล้วปลุกคนที่รอ
         finally:
+            # ไม่ว่าลูปจะจบปกติหรือจบเพราะ error ต้องคืนกล้องและปลุก Main Thread เสมอ
             cap.release()
             with self._cond:
                 self._ended = True
                 self._cond.notify_all()
 
-    # เรียกจากลูปหลัก: รอภาพใหม่ที่ยังไม่เคยส่ง แล้วคืนเป็น FramePacket
+    # -------------------------------------------------------------------------
+    # เรียกจาก Main Thread (Consumer): รอและรับภาพล่าสุดที่ยังไม่เคยอ่าน
+    # - Output: FramePacket (ภาพล่าสุด), None (เมื่อปิดกล้องปกติ), หรือโยน CameraError
+    # -------------------------------------------------------------------------
     def read(self) -> FramePacket | None:
         """Return the newest frame not yet returned.
 
@@ -183,40 +214,49 @@ class CameraSource(FrameSource):
         if self._thread is None and not self._ended:
             raise RuntimeError("source is not open")
         if self._stop.is_set():
-            return None  # closed
+            return None  # กล้องถูกสั่งปิดแล้ว
+
         with self._cond:
-            # รอจนมีภาพใหม่หรือ thread จบ แต่ไม่เกิน read_timeout_s
+            # หลับรอจนกว่าจะมีภาพใหม่ (_latest_seq > _read_seq) หรือเธรดจบลง
+            # (จำกัดเวลารอไม่เกิน read_timeout_s เพื่อไม่ให้โปรแกรมค้างตลอดกาล)
             self._cond.wait_for(
                 lambda: self._latest_seq > self._read_seq or self._ended,
                 timeout=self.read_timeout_s,
             )
-            # มีภาพใหม่: จำว่าอ่านแล้ว และหยิบภาพออกมา
+
+            # กรณีที่ 1: มีภาพใหม่เข้ามา -> อัปเดตว่าอ่านแล้ว และหยิบข้อมูลออกมา
             if self._latest_seq > self._read_seq:
                 self._read_seq = self._latest_seq
                 image, grabbed_at = self._latest
                 seq = self._latest_seq
-            # ไม่มีภาพและ thread เจอ error -> แจ้ง CameraError (ไม่เงียบ)
+            # กรณีที่ 2: เธรดเจอ error (เช่น สายกล้องหลุด) -> โยน CameraError ชัดเจน
             elif self._error is not None:
                 raise CameraError(self._error)
-            # thread จบปกติ (ถูกปิด) -> None
+            # กรณีที่ 3: เธรดจบลงตามปกติ (ถูกสั่งปิด) -> คืน None
             elif self._ended:
                 return None
+            # กรณีที่ 4: รอจนหมด timeout แล้วยังไม่ได้ภาพ -> โยน CameraError
             else:
                 raise CameraError(
                     f"camera {self.index} gave no frame for {self.read_timeout_s:.1f} s"
                 )
-        # กล้อง: timestamp = เวลาที่ grab ภาพ (นาฬิกาจริง)
+
+        # สำหรับกล้องสด: timestamp และ grabbed_at คือเวลาจริงตอนได้ภาพเหมือนกัน
+        # และ index คือเลขลำดับ seq (ถ้าเลขกระโดดแปลว่ามีเฟรมเก่าถูกดรอปไป)
         return FramePacket(image, grabbed_at, seq, grabbed_at)
 
-    # สั่งหยุด thread แล้วรอสูงสุด 2 วินาที
-    # ถ้า thread ค้างอยู่ใน native read ไม่ปล่อยกล้องจากที่นี่ (thread ปล่อยเองตอนอ่านเสร็จ)
+    # -------------------------------------------------------------------------
+    # ปิดกล้องอย่างปลอดภัย (ไม่แย่งปล่อยกล้องจาก Main Thread เพื่อกัน Crash)
+    # -------------------------------------------------------------------------
     def close(self) -> None:
-        self._stop.set()
+        self._stop.set()  # ส่งสัญญาณบอก Background Thread ให้หยุดลูป
         if self._thread is None:
             return
+        # รอให้ Background Thread ออกจากลูปและปล่อยกล้องเองใน `finally:` สูงสุด 2 วิ
         self._thread.join(timeout=_JOIN_TIMEOUT_S)
         if self._thread.is_alive():
-            # Blocked in a native read; the thread releases the camera when it returns.
+            # ถ้าเธรดยังค้างอยู่ใน native cap.read() ไม่ฝืนสั่ง release จากตรงนี้
+            # ปล่อยให้เธรดนั้นคืนกล้องเองเมื่อหลุดออกมา และไม่รีเซ็ต _thread กันเปิดซ้อน
             log.warning("camera %d grabber still blocked; it will release on return", self.index)
         else:
             self._thread = None

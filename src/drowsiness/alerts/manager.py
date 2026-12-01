@@ -18,6 +18,7 @@ from typing import Protocol
 from drowsiness.alerts import messages
 from drowsiness.config import AlertsConfig
 from drowsiness.logic import LEVEL, REASON_STATE, REASONS
+from drowsiness.logic.calibration import STEP_EYES_CLOSED
 from drowsiness.types import AlertEvent, AlertLevel, DriverState, LogicOutput
 
 log = logging.getLogger(__name__)
@@ -29,6 +30,7 @@ class SoundCue(enum.Enum):
     WARNING = "warning"
     ALARM = "alarm"
     STOP = "stop"
+    CUE = "cue"  # guided calibration: close / reopen the eyes; never cuts an alert sound
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +50,7 @@ class AlertDecision:
     toast: str | None = None  # short INFO message (e.g. "Calibrated - monitoring")
     events: tuple[AlertEvent, ...] = ()
     suppressed: bool = False  # an announcement held back by the cooldown (logged)
+    progress: float | None = None  # guided calibration step progress 0..1 (progress bar)
 
     @property
     # True ถ้าเฟรมนี้มีเสียงเตือนจริง
@@ -66,7 +69,7 @@ class AlertSink(Protocol):
 _ALERT_LEVELS = (AlertLevel.WARNING, AlertLevel.ALARM)
 # ลำดับความรุนแรงของเหตุผล (เลขน้อย = รุนแรงกว่า)
 _PRIORITY = {reason: i for i, reason in enumerate(REASONS)}  # lower = more serious
-_NO_TOAST = {"recalibrating"}  # the calibrating bar already says it
+_NO_TOAST = {"recalibrating", "guided_calibration"}  # the calibrating bar already says it
 
 
 # reason รุนแรงกว่า than ไหม
@@ -96,6 +99,9 @@ class AlertManager:
         self._escalated = False
         self._toast: str | None = None
         self._toast_until = float("-inf")
+        self._prev_cal_step: int | None = None  # guided calibration step last frame
+        self._prev_retry = False  # ... and whether it was a retry
+        self._cue_pending = False  # a CUE waiting for a frame with no other sound
 
     @property
     # มี sink ไหนเล่นเสียงได้ไหม (ไม่ได้ -> banner แสดง SOUND OFF)
@@ -172,11 +178,27 @@ class AlertManager:
             self._next_repeat = self._entry_reason = self._announced = self._eased_since = None
         self._prev_state, self._prev_level = state, level
 
+        # guided calibration: ขั้นไหน, ลองซ้ำไหม, คืบหน้าเท่าไร (จาก metrics ของ logic)
+        calibrating = state == DriverState.CALIBRATING or bool(out.metrics.get("calibrating"))
+        step_value = out.metrics.get("calibration_step") if calibrating else None
+        step = None if step_value is None else int(step_value)
+        # บี๊บสั้นตอนเข้า/ออกจากขั้น "หลับตา" และตอนเริ่มหลับตาซ้ำ คนขับจะได้รู้โดยไม่ต้องมองจอ
+        # เสียงเตือนจริงสำคัญกว่า: ถ้าเฟรมนี้มีเสียงอื่น เก็บบี๊บไว้เล่นเฟรมถัดไปที่ว่าง (ไม่ทิ้ง)
+        retry = step is not None and bool(out.metrics.get("calibration_retry"))
+        in_step2, was_step2 = step == STEP_EYES_CLOSED, self._prev_cal_step == STEP_EYES_CLOSED
+        if in_step2 != was_step2 or (in_step2 and was_step2 and retry and not self._prev_retry):
+            self._cue_pending = True
+        if self._cue_pending and sound == SoundCue.NONE:
+            sound, self._cue_pending = SoundCue.CUE, False
+        self._prev_cal_step, self._prev_retry = step, retry
+
         # เลือกข้อความบน banner
+        progress = None
         if level in _ALERT_LEVELS:
             text = messages.ESCALATED if self._escalated else messages.message_for(reason, level)
-        elif state == DriverState.CALIBRATING or out.metrics.get("calibrating"):
-            text = messages.CALIBRATING
+        elif calibrating:
+            text = messages.calibration_message(step, retry)
+            progress = out.metrics.get("calibration_progress") if step is not None else None
         else:
             text = None
         # สร้างผลการตัดสินของเฟรมนี้
@@ -192,6 +214,7 @@ class AlertManager:
             toast=self._toast if now < self._toast_until else None,
             events=tuple(out.events),
             suppressed=suppressed,
+            progress=progress,
         )
 
     # นับว่าเหตุผลเบาลงมานานแค่ไหน: ต้องเบาต่อเนื่อง rearm_s ถึงจะนับว่าจบจริง

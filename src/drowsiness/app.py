@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import logging
 import time
 from collections import deque
@@ -21,7 +22,7 @@ import numpy as np
 
 from drowsiness.alerts import AlertManager, build_alerts
 from drowsiness.capture import CameraError, FrameSource, open_source
-from drowsiness.config import Config, ConfigError, load_config
+from drowsiness.config import CALIBRATION_MODES, Config, ConfigError, load_config
 from drowsiness.feature_log import FeatureCsvWriter
 from drowsiness.logic import DriverMonitor
 from drowsiness.perception import Perception, PerceptionSetupError, build_perception
@@ -33,6 +34,7 @@ log = logging.getLogger("drowsiness")
 WINDOW_NAME = "Drowsiness Detection"
 _QUIT_KEYS = {ord("q"), 27}  # q, Esc
 _RECALIBRATE_KEY = ord("c")
+_GUIDED_KEY = ord("g")  # guided 3-step calibration, while parked
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,7 +142,8 @@ def run_loop(
                 if decision is not None and alerts is not None:  # last: nothing covers it
                     draw_banner(packet.image, decision, decision.timestamp, cfg.alerts.flash_hz,
                                 sound_off=not alerts.sound_available)  # fmt: skip
-                # แสดงภาพ แล้วเช็คปุ่ม: q/Esc หรือปิดหน้าต่าง = ออก, c = calibrate ใหม่
+                # แสดงภาพ แล้วเช็คปุ่ม: q/Esc หรือปิดหน้าต่าง = ออก, c = calibrate ใหม่ (passive),
+                # g = guided 3 ขั้น (จอดรถเท่านั้น)
                 cv2.imshow(WINDOW_NAME, packet.image)
                 key = cv2.waitKey(1) & 0xFF
                 visible = cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE)
@@ -148,6 +151,8 @@ def run_loop(
                     break
                 if key == _RECALIBRATE_KEY and monitor is not None:
                     monitor.recalibrate()
+                if key == _GUIDED_KEY and monitor is not None:
+                    start_guided(monitor, alerts)
 
             # latency = เวลาตอนนี้ - เวลาที่ grab ภาพ (งบ < 50 ms)
             last_latency_ms = (time.perf_counter() - packet.grabbed_at) * 1000.0
@@ -196,7 +201,44 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-debug", action="store_true", help="hide the debug overlay (the banner stays)"
     )
+    parser.add_argument(
+        "--calibration",
+        choices=CALIBRATION_MODES,
+        help="startup calibration: passive (auto, the default) or guided (3 steps, while "
+        "parked only). Press g later for guided, c for passive",
+    )
     return parser
+
+
+# auto -> passive เสมอ (กล้องและไฟล์): ถ้าแอปรีสตาร์ทระหว่างขับ จะไม่สั่งให้หลับตา
+# guided ทำได้ด้วยปุ่ม g ตอนจอดรถ หรือบังคับตั้งแต่เริ่มด้วย --calibration guided
+def resolve_calibration_mode(cfg: Config) -> Config:
+    """Replace calibration.mode "auto" with passive.
+
+    Startup never asks for guided steps on its own: the app may be restarted while
+    driving. Guided runs on the `g` key (while parked) or with `--calibration guided`.
+    Guided on a live camera with sound turned off (`--mute`) also becomes passive, like
+    the `g` key: the beep is the only cue to reopen the eyes. A video file keeps guided
+    (a replay has no driver to cue, and headless replays are muted anyway).
+    """
+    # กล้องสด + guided + ปิดเสียง -> passive (เหมือนปุ่ม g: ไม่มีบี๊บบอกให้ลืมตา)
+    source = cfg.capture.source
+    live = isinstance(source, int) or str(source).isdigit()
+    if cfg.calibration.mode == "guided" and live and not cfg.alerts.sound:
+        log.warning("guided calibration needs sound (a beep says when to open your eyes)")
+    elif cfg.calibration.mode != "auto":
+        return cfg
+    calibration = dataclasses.replace(cfg.calibration, mode="passive")
+    return dataclasses.replace(cfg, calibration=calibration)
+
+
+# ปุ่ม g: guided calibration ต้องมีเสียง (บี๊บบอกให้ลืมตาตอนหลับตาอยู่)
+def start_guided(monitor: DriverMonitor, alerts: AlertManager | None) -> bool:
+    """Handle the `g` key. Guided needs sound: the beep is the cue to reopen the eyes."""
+    if alerts is None or not alerts.sound_available:
+        log.warning("guided calibration needs sound (a beep says when to open your eyes)")
+        return False
+    return monitor.recalibrate_guided()
 
 
 # จุดเริ่มโปรแกรม: อ่านตัวเลือก -> โหลด config -> เปิดทุกส่วน -> รันลูป -> คืน exit code
@@ -221,6 +263,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         overrides["alerts"]["sound"] = False
     if args.no_debug:
         overrides["overlay"] = {"landmarks": False, "values": False, "logic": False}
+    if args.calibration is not None:
+        overrides["calibration"] = {"mode": args.calibration}
     try:
         # config ผิด -> แจ้ง error แล้วจบด้วย exit code 2
         cfg = load_config(args.config, overrides)
@@ -259,6 +303,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             # logic และ alerts ต้องมี perception ก่อน (โหมด --no-perception ไม่มี)
             monitor = alerts = None
             if perception is not None:
+                cfg = resolve_calibration_mode(cfg)
+                log.info("calibration mode: %s", cfg.calibration.mode)
                 monitor = DriverMonitor(cfg)
                 alerts = stack.enter_context(build_alerts(cfg))
             stats = run_loop(

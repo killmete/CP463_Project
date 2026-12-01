@@ -21,10 +21,25 @@ runtime:
   log_features: null     # path of a feature CSV to write (--log-features), null = off
 
 calibration:
-  duration_s: 5.0        # eyes open, facing forward
+  mode: auto             # auto | guided | passive at startup. auto = passive (an app restarted
+                         # while driving must never ask for closed eyes). Guided later: key
+                         # 'g', while parked; 'c' is always passive.
+  duration_s: 5.0        # passive: eyes open, facing forward
   min_valid_frames_ratio: 0.7
   max_attempts: 3        # then fall back to the absolute EAR threshold and zero pose offsets
+                         # (passive attempts, and guided step 1 attempts)
   min_open_ear: 0.15     # a calibrated "open" EAR below this means eyes were not open (starting point)
+  # Guided calibration (3 steps):
+  open_s: 3.0            # step 1: look ahead, eyes open, mouth closed
+  eyes_closed_s: 2.5     # step 2: close both eyes
+  mouth_open_s: 2.5      # step 3: open the mouth wide
+  settle_s: 0.5          # start of steps 1-2 ignored (the driver is still reacting)
+  mouth_settle_s: 1.0    # step 3 starts with the eyes closed: hear the beep, open, read
+  max_step_attempts: 2   # steps 2 and 3: then that step alone falls back (step 1 is kept)
+  max_closed_ratio: 0.5  # step 2 passes when closed EAR <= this x open EAR, per eye
+                         # (a looser closure would make narrowed eyes count as closed)
+  min_mouth_gain: 0.25   # step 3 passes when open MAR >= closed MAR + this (a weak
+                         # opening falls back to the fixed mar_threshold; starting point)
 
 eyes:
   closed_ratio: 0.2      # PERCLOS-P80: closed when EAR < closed + 0.2 * (open - closed)  (§6)
@@ -42,6 +57,10 @@ perclos:
 
 yawn:
   mar_threshold: 0.35    # tuned in milestone 5 (was 0.6; labelled yawns median MAR ~0.46)
+                         # used by passive calibration, or when guided step 3 fell back
+  mar_open_fraction: 0.5 # guided: threshold = closed + fraction x (open - closed) MAR ...
+  mar_min: 0.25          # ... clamped to [mar_min, mar_max] (starting points)
+  mar_max: 0.6
   min_duration_s: 0.75   # tuned in milestone 5 (was 1.0)
   count_window_s: 300.0
   warning_count: 3

@@ -8,7 +8,9 @@ visible).
 ## Chosen method (see `docs/literature-review.md`)
 Facial landmarks (MediaPipe Face Landmarker) → geometric features
 (EAR, MAR, head pose) → time-based rules aligned with PERCLOS and Euro
-NCAP driver-monitoring definitions, with per-driver calibration. Distraction
+NCAP driver-monitoring definitions, with per-driver calibration (passive at
+startup and on `c`; guided 3-step on `g` while parked, measuring closed-eye EAR,
+floored at the passive estimate, and mouth MAR). Distraction
 uses head pose only: iris gaze is not implemented (`FrameFeatures.gaze` is always
 `None`). Planned upgrades, in the order the M5 evaluation suggests:
 1. iris-based gaze for the distraction rules (look-aside F1 is only 0.41);
@@ -29,10 +31,11 @@ python -m venv .venv && .venv\Scripts\activate
 pip install -r requirements-dev.txt && pip install --no-deps -r requirements-mediapipe.txt
 pip install -e . --no-deps
 python -m drowsiness.perception.fetch_model      # models/face_landmarker.task (gitignored)
-python -m drowsiness --source 0                 # webcam + debug overlay (q/Esc quits, c recalibrates)
+python -m drowsiness --source 0                 # webcam + debug overlay (q/Esc quits, c recalibrates, g guided while parked)
 python -m drowsiness --source clip.mp4 --no-display --max-frames 300 --log-features out.csv
 python -m drowsiness --source 0 --mute --no-debug # banner only (no sound, no debug overlay)
 python -m drowsiness --source 0 --no-perception # capture only
+python -m drowsiness --source 0 --calibration guided # startup: auto (= passive, default) | guided | passive
 pytest -q        # DROWSINESS_CAMERA_TESTS=1: webcam tests; DROWSINESS_PERF_SOURCE=<img|clip>: face speed check
 ruff check . && ruff format --check .
 python -m eval.extract --workers 8 && python -m eval.tune --workers 16 && python -m eval.report --workers 16  # M5 eval (data/ needed; see eval/README.md)
@@ -75,8 +78,13 @@ data/, models/      # gitignored
 - `PerceptionOutput`: `features`, `landmarks` ((478, 3) pixels, or None),
   `perception_ms`. Only `features` goes to logic.
 - `LogicOutput`: `state`, `events` (on transitions, plus INFO calibration events), `reasons` (active,
-  highest priority first), `metrics` (live timers for overlay/logs). Logic API:
-  `DriverMonitor(cfg).update(features) -> LogicOutput`, `.recalibrate()`.
+  highest priority first), `metrics` (live timers for overlay/logs; floats only, e.g.
+  `calibration_step` 1/2/3 during guided calibration). Logic API:
+  `DriverMonitor(cfg).update(features) -> LogicOutput`, `.recalibrate()` (`c`, always
+  passive; cancels a running guided one), `.recalibrate_guided() -> bool` (`g`,
+  accepted only in NORMAL; state CALIBRATING with only the no-face rule until done).
+  `DriverMonitor` takes `cfg.calibration.mode` as given; `auto` = passive (also
+  resolved so by `app.py`). `app.py` starts guided only if sound is available.
 - `DriverState` enum: `CALIBRATING`, `NORMAL`, `DROWSY_WARNING`,
   `DROWSY_ALARM`, `DISTRACTED`, `NO_FACE`.
 - `AlertLevel` enum: `INFO` < `WARNING` < `ALARM`.
@@ -136,3 +144,5 @@ Changing these requires `system-architect` sign-off and updating every caller.
    NTHU-DDD, DMD, YawDD and UTA-RLDD; own clips not recorded yet; results in
    `eval/reports/m5-evaluation.md`, applied values in `docs/architecture.md`).
 6. (Optional) CNN eye-state model, night/IR robustness, notifications.
+   Guided per-driver calibration (closed-eye EAR, mouth MAR) is done; its dataset
+   simulation (`eval/guided_sim.py`) is pending until `data/` is available.

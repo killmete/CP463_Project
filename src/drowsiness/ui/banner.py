@@ -24,8 +24,9 @@ _RED, _DARK_RED, _AMBER, _GREY, _GREEN = (
     (150, 150, 150),
     (0, 200, 0),
 )  # BGR
-_BLACK, _WHITE = (0, 0, 0), (255, 255, 255)
+_BLACK, _WHITE, _DARK_GREY = (0, 0, 0), (255, 255, 255), (80, 80, 80)
 _BORDER_PX = 8
+_PROGRESS_PX = 5  # calibration progress bar along the bottom of the banner
 _BANNER_RATIO = 0.12
 _TOAST_Y = 110  # below the status bar and the debug logic panel (top right)
 
@@ -83,6 +84,13 @@ def draw_banner(
         (w, h), _ = cv2.getTextSize(decision.message, _FONT, scale, thick)
         org = ((width - w) // 2, height - (bar - h) // 2)
         cv2.putText(image, decision.message, org, _FONT, scale, text_color, thick, cv2.LINE_AA)
+        # guided calibration: แถบความคืบหน้าของขั้นตอนตามขอบล่างของ banner
+        if decision.progress is not None and level not in (AlertLevel.WARNING, AlertLevel.ALARM):
+            done = round(width * min(1.0, max(0.0, decision.progress)))
+            top = height - _PROGRESS_PX
+            cv2.rectangle(image, (0, top), (width - 1, height - 1), _DARK_GREY, thickness=-1)
+            if done > 0:  # cv2.rectangle includes its end pixel
+                cv2.rectangle(image, (0, top), (done - 1, height - 1), _WHITE, thickness=-1)
     # เสียงใช้ไม่ได้ -> ป้าย SOUND OFF ให้คนขับรู้ว่ามีแต่การเตือนทางภาพ
     if sound_off:  # the driver must know that alerts are visual only
         bar = banner_height(image) if decision.message is not None else 28

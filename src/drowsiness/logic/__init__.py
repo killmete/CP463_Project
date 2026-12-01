@@ -7,7 +7,7 @@ used, so a feature CSV replays exactly. See docs/architecture.md (Logic).
 from __future__ import annotations
 
 from drowsiness.config import Config
-from drowsiness.logic.calibration import Calibration, Calibrator
+from drowsiness.logic.calibration import Calibration, Calibrator, GuidedCalibrator
 from drowsiness.logic.rules import REASON_STATE, REASONS, RuleEngine
 from drowsiness.logic.state_machine import LEVEL, StateMachine
 from drowsiness.types import AlertEvent, AlertLevel, DriverState, FrameFeatures, LogicOutput
@@ -21,28 +21,73 @@ class DriverMonitor:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
         # กฎตรวจจับทั้งหมด, ตัวรวมสถานะ, และตัว calibrate (เริ่ม calibrate ทันที)
+        # calibration.mode = guided -> 3 ขั้นตอนตอนเริ่ม; auto/passive -> แบบเดิม
+        # (auto = passive เสมอ กันแอปรีสตาร์ทระหว่างขับแล้วสั่งให้หลับตา; guided ทีหลังใช้ปุ่ม g)
         self._rules = RuleEngine(cfg)
         self._machine = StateMachine(cfg.state_machine.clear_s)
-        self._calibrator: Calibrator | None = Calibrator(cfg.calibration)
+        self._calibrator: Calibrator | GuidedCalibrator | None = (
+            GuidedCalibrator(cfg.calibration, cfg.signals.max_gap_s)
+            if cfg.calibration.mode == "guided"
+            else Calibrator(cfg.calibration)
+        )
         self.calibration: Calibration | None = None
         self._last_t: float | None = None
         # event ที่รอส่งในเฟรมถัดไป (เช่นแจ้งว่ากำลัง recalibrate)
         self._pending: list[AlertEvent] = []
+        # True = guided จากปุ่ม g กำลังทำงาน (มีค่าเดิมอยู่แต่พักกฎตา/ปาก, สถานะ CALIBRATING)
+        self._guided_recal = False
 
     @property
     def state(self) -> DriverState:
         return self._machine.state
 
+    @property
+    def guided_active(self) -> bool:
+        """True while a guided calibration started by recalibrate_guided() runs."""
+        return self._guided_recal
+
     # เริ่ม calibrate ใหม่ (กดปุ่ม c) แต่ไม่ลบค่าเดิม กฎจึงยังทำงานต่อระหว่างรอ
     def recalibrate(self) -> None:
-        """Start a new calibration (e.g. a new driver).
+        """Start a new passive calibration (e.g. a new driver).
 
         The current calibration keeps the rules running until the new one succeeds, so
-        recalibrating never pauses detection or silences an active alert.
+        recalibrating never pauses detection or silences an active alert. Pressed during
+        a guided recalibration it cancels it: monitoring resumes at once on the previous
+        baseline, then the passive calibration runs as usual.
         """
+        # c ระหว่าง guided (ปุ่ม g) = ทางออกฉุกเฉิน: กลับมาตรวจจับเต็มรูปแบบทันทีด้วยค่าเดิม
+        if self._guided_recal:
+            self._guided_recal = False
+            self._rules.reset()  # rules were paused: restart their timers and windows
+            if self._last_t is not None and self._machine.state == DriverState.CALIBRATING:
+                self._pending.append(
+                    self._machine.force(self._last_t, DriverState.NORMAL, "guided_cancelled")
+                )
         self._calibrator = Calibrator(self.cfg.calibration)
         if self._last_t is not None:
             self._pending.append(self._info(self._last_t, "recalibrating", {}))
+
+    # guided 3 ขั้น (ปุ่ม g) ตอนจอดรถ: รับเฉพาะตอน NORMAL ไม่งั้นจะไปปิดเสียงเตือนที่กำลังดัง
+    def recalibrate_guided(self) -> bool:
+        """Start the three guided steps (key `g`, while parked). Returns True if started.
+
+        While it runs the state is CALIBRATING and only the no-face rule is active, so
+        closing the eyes or opening the mouth on request raises no false alert. Accepted
+        only in NORMAL with no calibration running: in an alert state, CALIBRATING would
+        take over after clear_s and silence a real alert. A refusal emits the INFO event
+        `guided_unavailable`; pressing `g` again while guided runs is ignored.
+        """
+        if self._guided_recal or self._last_t is None:
+            return False
+        if self._machine.state != DriverState.NORMAL or self._calibrator is not None:
+            self._pending.append(self._info(self._last_t, "guided_unavailable", {}))
+            return False
+        self._calibrator = GuidedCalibrator(self.cfg.calibration, self.cfg.signals.max_gap_s)
+        self._guided_recal = True
+        self._pending.append(
+            self._machine.force(self._last_t, DriverState.CALIBRATING, "guided_calibration")
+        )
+        return True
 
     # เรียกทุกเฟรมจาก app.py
     def update(self, f: FrameFeatures) -> LogicOutput:
@@ -58,9 +103,9 @@ class DriverMonitor:
             result = self._calibrator.update(f)
             if result is not None:
                 events.append(self._finish_calibration(t, result))
-        # ยังไม่มีค่าฐาน: ใช้แค่กฎไม่เห็นหน้า (กฎอื่นต้องรู้ค่าปกติของคนขับก่อน)
-        # มีค่าฐานแล้ว: ใช้กฎครบทุกข้อ
-        if self.calibration is None:
+        # ยังไม่มีค่าฐาน หรือกำลังทำ guided จากปุ่ม g: ใช้แค่กฎไม่เห็นหน้า
+        # (คนขับถูกสั่งให้หลับตา/อ้าปาก จึงห้ามเตือน microsleep/yawn); มีค่าฐานแล้ว: กฎครบ
+        if self.calibration is None or self._guided_recal:
             reasons, metrics = self._rules.update_no_face_only(f)
             base = DriverState.CALIBRATING
         else:
@@ -69,6 +114,11 @@ class DriverMonitor:
         # กำลัง recalibrate: บอก UI ให้แสดงข้อความ calibrating
         if self._calibrator is not None:
             metrics["calibrating"] = 1.0
+            # guided: บอก UI ว่าอยู่ขั้นไหน ลองซ้ำไหม และคืบหน้าแค่ไหน (เป็นตัวเลข)
+            if isinstance(self._calibrator, GuidedCalibrator):
+                metrics["calibration_step"] = float(self._calibrator.step)
+                metrics["calibration_retry"] = 1.0 if self._calibrator.retrying else 0.0
+                metrics["calibration_progress"] = self._calibrator.progress
         # ส่งเหตุผลที่เกิดขึ้นให้ state machine เลือกสถานะเดียว แล้วคืนผลรวม
         events += self._machine.update(t, reasons, base, self._details(metrics))
         return LogicOutput(self._machine.state, tuple(events), tuple(reasons), metrics)
@@ -84,20 +134,31 @@ class DriverMonitor:
     def _finish_calibration(self, t: float, cal: Calibration) -> AlertEvent:
         attempts = float(self._calibrator.attempts if self._calibrator else 0)
         self._calibrator = None
+        guided_recal, self._guided_recal = self._guided_recal, False
         previous = self.calibration
         # recalibrate ล้มเหลวแต่มีค่าเก่าที่ดีอยู่ -> เก็บค่าเก่าไว้
         if cal.fallback and previous is not None:
             # A failed recalibration keeps the previous (good) baseline.
-            return self._info(t, "recalibration_failed", {"attempts": attempts})
+            details: dict[str, float | str] = {"attempts": attempts, "mode": cal.mode}
+            if guided_recal:
+                # Rules were paused for the guided steps: restart them, and leave
+                # CALIBRATING explicitly (not via a "cleared" event).
+                self._rules.reset()
+                if self._machine.state == DriverState.CALIBRATING:
+                    return self._machine.force(
+                        t, DriverState.NORMAL, "recalibration_failed", extra=details
+                    )
+            return self._info(t, "recalibration_failed", details)
         self.calibration = cal
         # ค่าฐานเปลี่ยน -> รีเซ็ตตัวจับเวลาของกฎทั้งหมด
         if previous is not None:
             self._rules.reset()  # new baseline: restart timers and windows
-        details: dict[str, float | str] = {
+        details = {
             "neutral_pitch": cal.neutral_pitch,
             "neutral_yaw": cal.neutral_yaw,
             "neutral_roll": cal.neutral_roll,
             "valid_ratio": cal.valid_ratio,
+            "mode": cal.mode,
         }
         # ล้มเหลวครั้งแรก -> ใช้เกณฑ์ EAR ตายตัวแทน (calibration_fallback)
         # สำเร็จ -> เกณฑ์ตาปิด = 0.2 + 0.2 x 0.8 = 0.36 เท่าของ EAR ตอนลืมตา
@@ -109,7 +170,15 @@ class DriverMonitor:
             frac = self.cfg.eyes.closed_ear_fraction
             details["ear_open_left"] = cal.ear_open_left
             details["ear_open_right"] = cal.ear_open_right
-            details["ear_closed_threshold"] = frac + self.cfg.eyes.closed_ratio * (1.0 - frac)
+            if cal.ear_closed_left is not None and cal.ear_closed_right is not None:
+                # guided: measured closed EAR, closed when openness < eyes.closed_ratio
+                details["ear_closed_left"] = cal.ear_closed_left
+                details["ear_closed_right"] = cal.ear_closed_right
+            else:
+                details["ear_closed_threshold"] = frac + self.cfg.eyes.closed_ratio * (1.0 - frac)
+            if cal.mar_closed is not None and cal.mar_open is not None:
+                details["mar_closed"], details["mar_open"] = cal.mar_closed, cal.mar_open
+            details["mar_threshold"] = self._rules.mar_threshold(cal)
         # ยังอยู่ CALIBRATING -> เปลี่ยนเป็น NORMAL ทันที; สถานะอื่น (เช่น NO_FACE) แค่แจ้ง INFO
         if self._machine.state == DriverState.CALIBRATING:
             return self._machine.force(t, DriverState.NORMAL, reason, extra=details)

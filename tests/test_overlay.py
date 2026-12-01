@@ -63,6 +63,31 @@ def test_draw_status_turns_red_over_budget():
     assert slow[:, :, 2].max() > 200
 
 
+# บรรทัดสถานะ: guided บอกขั้น, calibrate ครั้งแรกไม่ใช่ "recalibrating", กด c จึงเป็น
+@pytest.mark.parametrize(
+    "state, metrics, expected",
+    [
+        (DriverState.CALIBRATING,
+         {"calibrating": 1.0, "calibration_step": 2.0, "calibration_retry": 1.0},
+         "CALIBRATING  (guided step 2/3 retry)"),
+        (DriverState.CALIBRATING, {"calibrating": 1.0}, "CALIBRATING"),
+        (DriverState.NORMAL, {"calibrating": 1.0}, "NORMAL  (recalibrating)"),
+    ],
+)  # fmt: skip
+def test_draw_logic_state_line(monkeypatch, state, metrics, expected):
+    from drowsiness.ui import overlay
+
+    texts = []
+    real = overlay.cv2.putText
+    monkeypatch.setattr(
+        overlay.cv2,
+        "putText",
+        lambda img, text, *a, **k: (texts.append(text), real(img, text, *a, **k)),
+    )
+    draw_logic(blank(), LogicOutput(state, (), (), metrics))
+    assert texts[0] == expected
+
+
 # วาดได้ทุกสถานะ
 @pytest.mark.parametrize("state", list(DriverState))
 def test_draw_logic_for_every_state(state):

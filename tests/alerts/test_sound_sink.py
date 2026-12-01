@@ -42,8 +42,58 @@ def test_patterns_are_short_float32_and_within_volume():
     for cue, data in patterns.items():
         assert data.dtype == np.float32
         assert np.abs(data).max() <= CFG.volume + 1e-6
-        assert 0.2 < len(data) / CFG.sample_rate < 1.5, cue
+        low = 0.05 if cue == SoundCue.CUE else 0.2  # the calibration cue is a short tick
+        assert low < len(data) / CFG.sample_rate < 1.5, cue
         assert abs(data[0]) < 1e-3 and abs(data[-1]) < 1e-3  # faded: no clicks
+
+
+# บี๊บ CUE เบาและสั้นกว่าเสียงเตือน
+def test_cue_is_gentler_and_shorter_than_alerts():
+    patterns = make_patterns(CFG.sample_rate, CFG.volume)
+    cue = patterns[SoundCue.CUE]
+    assert len(cue) < len(patterns[SoundCue.WARNING])
+    assert np.abs(cue).max() < np.abs(patterns[SoundCue.WARNING]).max()
+
+
+def _wait_for(predicate, timeout: float = 3.0) -> bool:
+    deadline = time.perf_counter() + timeout
+    while not predicate() and time.perf_counter() < deadline:
+        time.sleep(0.005)
+    return predicate()
+
+
+# CUE ไม่ตัดเสียงเตือนที่ยังดังอยู่: รอจนเสียงเตือนเล่นจบ แล้วค่อยเล่น (ไม่ทิ้ง)
+def test_cue_waits_until_a_playing_alert_has_finished():
+    backend = FakeBackend()
+    sink = SoundSink(CFG, lambda: backend, clock=lambda: 0.0)
+    rate = CFG.sample_rate
+    patterns = make_patterns(rate, CFG.volume)
+    alarm = f"play {len(patterns[SoundCue.ALARM])}@{rate}"
+    cue = f"play {len(patterns[SoundCue.CUE])}@{rate}"
+
+    sink.emit(decision(SoundCue.ALARM))
+    assert _wait_for(lambda: backend.calls == [alarm])
+    sink.emit(decision(SoundCue.CUE))  # the alarm is still playing: the cue waits
+    time.sleep(0.1)
+    assert backend.calls == [alarm]
+    # The worker waits out the alarm's length (~1 s, real time), then plays the cue,
+    # even though this fake clock never moves.
+    assert _wait_for(lambda: backend.calls == [alarm, cue])
+    sink.close()
+
+
+# STOP หยุดเสียงเตือน -> CUE ที่รออยู่เล่นทันที
+def test_a_waiting_cue_plays_right_after_stop():
+    backend = FakeBackend()
+    sink = SoundSink(CFG, lambda: backend, clock=lambda: 0.0)  # the alarm never ends by itself
+    rate = CFG.sample_rate
+    cue = f"play {len(make_patterns(rate, CFG.volume)[SoundCue.CUE])}@{rate}"
+    sink.emit(decision(SoundCue.ALARM))
+    sink.emit(decision(SoundCue.CUE))
+    sink.emit(decision(SoundCue.STOP))
+    sink.close()
+    # close() stops the device last.
+    assert backend.calls[1:] == ["stop", cue, "stop"]
 
 
 # เสียงถึงอุปกรณ์ตามลำดับ

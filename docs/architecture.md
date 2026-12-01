@@ -61,7 +61,8 @@ Method: `docs/literature-review.md` §2A (EAR, PERCLOS-P80, MAR, head pose), §3
 (Euro NCAP timings), §6 (rule list, P80 formula).
 ```
 logic/
-  calibration.py    Calibrator -> Calibration (per-eye open EAR, neutral pitch/yaw/roll)
+  calibration.py    Calibrator (passive) / GuidedCalibrator (3 steps) -> Calibration
+                    (per-eye open EAR, neutral pitch/yaw/roll; guided adds closed EAR, MAR)
   signals.py        time-weighted samples, gap handling, median smoothing, sliding windows
   rules.py          one detector per condition -> active reasons + metrics
   state_machine.py  priority + hysteresis -> DriverState, AlertEvents on transitions
@@ -91,21 +92,114 @@ logic/
   restarts once the driver has been on-road for `state_machine.clear_s`.
 - **Yawns** are counted once per mouth opening; only a seen closed mouth ends
   it, not a face dropout.
-- **Eyes:** each eye is normalised by its own calibrated open EAR, and openness is the
+- **Eyes:** each eye is normalised by its own calibration, and openness is the
   mean of the eyes that are available (not the min: noise in one eye, yaw
-  foreshortening and one-eye occlusion would cause false closures). The closed
-  EAR is estimated as `eyes.closed_ear_fraction` x open, because calibration only
-  sees open eyes. P80 closed: `ear < closed + closed_ratio * (open - closed)`.
-- **Calibration:** median of the valid frames over `duration_s`. If it fails,
+  foreshortening and one-eye occlusion would cause false closures). P80 closed:
+  `ear < closed + closed_ratio * (open - closed)`. How `closed` is known, and what
+  `metrics["eye_openness"]` means, depends on the calibration mode:
+
+  | | passive (or guided step 2 fell back) | guided (closed EAR measured) |
+  |---|---|---|
+  | closed EAR | estimated: `eyes.closed_ear_fraction` x open | measured per eye (step 2 median), **floored at** `closed_ear_fraction` x open |
+  | `eye_openness` | `ear / open` (about 1 open; can exceed 1) | `(ear - closed) / (open - closed)`, clamped to [0, 1] |
+  | eyes closed when | `openness < frac + closed_ratio * (1 - frac)` (0.36) | `openness < closed_ratio` (0.2) |
+
+  Both are the same P80 rule; guided just uses the driver's real closed EAR. In
+  M5, DMD subject 29's closed eyes measured 0.45 x open, above the passive
+  estimate, which caused 11 of the 14 missed long closures (`docs/report.md`).
+  In open-EAR units the guided threshold is `c + closed_ratio * (1 - c)` with
+  `c = closed / open`. Two bounds keep it safe:
+  - **Floor (code review B1):** a deliberate, squeezed closure in step 2 reads lower
+    than the drooping lids of a drowsy driver, so a raw `c` of 0.1 would put the
+    threshold at 0.28 x open, below the M5-tuned 0.36, and miss closures that passive
+    catches. `c` is therefore floored at `closed_ear_fraction` (0.2), which gives the
+    passive 0.36. Guided can only make eye-closure detection *more* sensitive.
+  - **Cap:** step 2 fails when `c > max_closed_ratio` (0.5), i.e. a threshold of at
+    most 0.6 x open. A looser "closure" would make narrowed eyes (glancing down,
+    smiling, glare) count as closed, which would feed microsleep, PERCLOS and head_nod.
+
+  Not yet evaluated on the datasets: `eval/guided_sim.py` is pending until `data/`
+  is available. The bounds are starting points.
+- **Yawn threshold:** guided step 3 gives a per-driver MAR threshold
+  `mar_closed + yawn.mar_open_fraction * (mar_open - mar_closed)`, clamped to
+  `[yawn.mar_min, yawn.mar_max]`; otherwise `yawn.mar_threshold` (0.35). It is in
+  `metrics["mar_threshold"]`. (M5: the fixed threshold caught 93% of male vs 79% of
+  female YawDD yawns.) Step 3 needs `mar_open >= mar_closed + min_mouth_gain` (0.25),
+  so a weak opening falls back to 0.35 rather than giving a low threshold that
+  talking could cross.
+- **Calibration flow:**
+
+  | When | How | Detection meanwhile |
+  |---|---|---|
+  | startup, `calibration.mode: auto` (default) or `passive` | passive, 5 s | only no-face (no baseline yet) |
+  | startup, `--calibration guided` | guided 3 steps | only no-face |
+  | `c`, `.recalibrate()` | passive, 5 s | **all rules**, on the old baseline |
+  | `g`, `.recalibrate_guided()` (parked) | guided 3 steps | **only no-face**, state `CALIBRATING` |
+
+  `auto` is passive for every source (camera and file): an app restarted while
+  driving must never ask the driver to close their eyes. `DriverMonitor(cfg)` uses
+  `GuidedCalibrator` at startup only for `guided`; `app.py` also resolves `auto` to
+  `passive` (`resolve_calibration_mode`, via `dataclasses.replace`). The
+  `DriverMonitor(cfg)` signature is unchanged.
+- **Passive calibration:** median of the valid frames over `duration_s`. If it fails,
   it retries up to `max_attempts` times, then falls back to the absolute EAR
   threshold and emits `calibration_fallback`. The fallback keeps the median
   neutral pose if enough frames had a valid pose, else zero offsets.
-- **Recalibration** (`c` key, `.recalibrate()`): the rules keep running on the
+- **Guided calibration** (`g`, or `--calibration guided`; **while parked**: step 2 asks the driver to
+  close their eyes; its banner says "Parked only: close your eyes"). Nothing can
+  check that the car is parked, so this is on the driver. Three timed steps; the
+  start of each is ignored (`settle_s` 0.5 s, or `mouth_settle_s` 1.0 s for step 3,
+  which starts with the eyes closed) and the rest is reduced to medians. A step
+  passes only if valid data covers `min_valid_frames_ratio` of that window **in
+  time** (each frame credited with the gap since the previous one, capped at
+  `signals.max_gap_s`), so a stalled camera cannot pass a step on a few frames:
+  1. `open_s` look ahead, eyes open, mouth closed: open EAR, neutral pose and
+     `mar_closed`. Same checks as passive; retries up to `max_attempts`, then the
+     whole calibration falls back (`mode="guided"`).
+  2. `eyes_closed_s` eyes closed: passes when both eyes' closed EAR <=
+     `max_closed_ratio` x open. After `max_step_attempts` failures only the closed
+     EAR is dropped (passive eye formula), step 1 is kept.
+  3. `mouth_open_s` mouth wide open: passes when `mar_open >= mar_closed +
+     min_mouth_gain`. After `max_step_attempts` failures `mar_closed`/`mar_open` are
+     dropped (fixed yawn threshold). Skipped if step 1 had no `mar_closed`.
+
+  While it runs, only the no-face rule is active (as in passive) and logic adds
+  `metrics["calibration_step"]` (1/2/3), `calibration_retry` (0/1) and
+  `calibration_progress` (0..1), all floats. The `calibrated` event's details add
+  `mode`, `ear_closed_left/right`, `mar_closed`, `mar_open` (when measured) and
+  `mar_threshold`.
+- **Recalibration** (`c` key, `.recalibrate()`): **always passive**, because the
+  driver may be driving. The rules keep running on the
   old calibration until the new one succeeds, so it never pauses detection or
   silences an alarm (`metrics["calibrating"]` is 1 meanwhile). Success replaces
-  the baseline and restarts the timers; failure keeps the old baseline. Events:
+  the baseline (so any guided closed-EAR/MAR values are dropped: it may be a new
+  driver) and restarts the timers; failure keeps the old baseline. Events:
   `recalibrating`, then `calibrated` or `recalibration_failed`, all `INFO` and
-  without a state change. Only the first calibration uses `CALIBRATING`.
+  without a state change.
+- **Guided recalibration** (`g` key, `.recalibrate_guided() -> bool`, parked only):
+  - **Accepted only in `NORMAL`** with no calibration running. In an alert state the
+    rules would be paused and `CALIBRATING` (rank 0) would take over after `clear_s`,
+    silencing a real alert; during `NO_FACE` or another calibration it makes no
+    sense. A refusal emits the INFO event `guided_unavailable` (toast "Guided
+    unavailable right now"). `g` again while guided runs is ignored silently (no
+    restart, so the pause is not extended). Before the first frame it does nothing.
+  - `app.py` (`start_guided`) also refuses it without sound (`alerts.sound_available`
+    false, or no AlertManager), logging a warning: the beep is the cue to reopen the eyes.
+  - **While it runs:** the state is forced to `CALIBRATING` (event
+    `guided_calibration`, INFO, no toast because the banner shows the steps), and only
+    the no-face rule runs: closing the eyes for 2.5 s or opening the mouth on request
+    raises no microsleep/yawn and does not feed PERCLOS or the yawn count. `NO_FACE`
+    still works. CUE beeps play as at startup. Detection is paused for about 8 s
+    (up to about 19 s with every retry).
+  - **Success:** the new guided baseline replaces the old one, the rule timers
+    restart, and `calibrated` moves `CALIBRATING` -> `NORMAL` (INFO if `NO_FACE`).
+  - **Failure** (step 1 falls back): the old baseline is kept; `recalibration_failed`
+    (details `attempts`, `mode`) is the forced `CALIBRATING` -> `NORMAL` transition (not
+    a `cleared` event), and the rule timers restart.
+  - **`c` during it = emergency exit:** guided is cancelled, the state returns to
+    `NORMAL` at once (`guided_cancelled`, toast "Guided cancelled - monitoring"), all
+    rules resume on the old baseline (timers restarted), and a passive recalibration
+    starts as usual (`recalibrating`).
 - **Nod vs pitch-down distraction:** a nod needs the eyes to be *not confidently open*
   (closed or unknown). Head down with open eyes counts only as distraction.
 - **Priority:** `DROWSY_ALARM` > `NO_FACE` > `DISTRACTED` > `DROWSY_WARNING` > `NORMAL`.
@@ -116,7 +210,9 @@ logic/
   `reason` is the top active condition: `sleep`, `microsleep`, `perclos_alarm`,
   `perclos_warning`, `yawning`, `head_nod`, `long_distraction`,
   `short_distraction`, `no_face`, `calibrated`, `calibration_fallback`, `cleared`,
-  plus the INFO events `recalibrating` and `recalibration_failed` (which don't
+  `guided_calibration` (`NORMAL` -> `CALIBRATING`), `guided_cancelled` and, after a
+  failed `g`, `recalibration_failed` (both `CALIBRATING` -> `NORMAL`), plus the INFO
+  events `recalibrating`, `recalibration_failed` and `guided_unavailable` (which don't
   change the state; a calibration that ends during e.g. `NO_FACE` is also INFO).
   `details` always includes `previous_state` and `reasons` (all active
   reasons, comma-joined), plus metrics for each reason (see the M3 plan).
@@ -153,8 +249,9 @@ ui/
 - `AlertDecision` (frozen, defined in `alerts/`, used by `ui/` and the sinks):
   `timestamp`, `state`, `level` (the presented `AlertLevel`), `reason` (or None), `message`
   (banner text or None), `flash` (bool), `sound` (`SoundCue`: NONE / WARNING /
-  ALARM / STOP), `escalated` (bool), `toast` (INFO text or None), `events`
-  (this frame's logic events, for LogSink).
+  ALARM / STOP / CUE), `escalated` (bool), `toast` (INFO text or None), `events`
+  (this frame's logic events, for LogSink), `progress` (guided calibration step
+  progress 0..1, else None). `sounded` is true only for WARNING / ALARM.
 - **Banner reason:** the first entry of `logic_out.reasons` whose
   `REASON_STATE` (public in `drowsiness.logic`) is the current state. If there is none
   (the state is held during `clear_s`), it is the reason of the event that entered the state.
@@ -170,7 +267,8 @@ ui/
 | De-escalation ALARM -> `DROWSY_WARNING` (same drowsy episode, recovering) | STOP, no new chime | amber |
 | De-escalation ALARM -> `NO_FACE` / `DISTRACTED` (e.g. asleep and slumped out of view) | WARNING chime at once (replaces the alarm, no silent gap) | amber |
 | `cleared` / back to `NORMAL` or `CALIBRATING` | STOP | none |
-| INFO event (calibrated, calibration_fallback, recalibrating, recalibration_failed) | never | grey toast for `info_display_s` |
+| INFO event (calibrated, calibration_fallback, recalibrating, recalibration_failed, guided_calibration, guided_cancelled, guided_unavailable) | never | grey toast for `info_display_s` (none for recalibrating / guided_calibration: the calibrating bar says it) |
+| Guided calibration enters or leaves step 2 (eyes closed; leaving includes finishing), or step 2 starts a retry | CUE (short soft beep). If another sound is decided on that frame, the CUE waits for the next frame without one (never dropped) | grey bar with the step text and a progress bar |
 | Escalation: at least `escalation_count` `DROWSY_WARNING` announcements (sounded or held back by the cooldown) within `escalation_window_s`; bypasses the cooldown | that warning plays the ALARM pattern once (no loop) | red, steady, "Drowsy again - stop and rest"; repeats use the WARNING chime |
 
 - Every sounded announcement (repeats included) updates the "last sounded" time for its
@@ -194,7 +292,10 @@ ui/
   banner height.
 - `NORMAL`: no bar, just a small green "Monitoring" tag (shows the system is running).
   `CALIBRATING` (and recalibration, `metrics["calibrating"]`): grey bar "Calibrating -
-  look ahead". `NO_FACE`: amber bar "Face not visible - check camera".
+  look ahead". Guided calibration instead shows its step ("Look ahead, eyes open",
+  "Parked only: close your eyes", "Open your mouth wide", or "Again: ..." on a retry, from
+  `messages.calibration_message`) with a 5 px progress bar along the bottom of the
+  banner. `NO_FACE`: amber bar "Face not visible - check camera".
 - Flashing: ALARM alternates between red and dark at `flash_hz` (the phase comes from
   `now`), at most 3 Hz (photosensitivity limit).
 - Messages (`messages.py`, at most 32 characters so they fit in 640 px): sleep "WAKE UP -
@@ -209,6 +310,11 @@ ui/
 - Patterns are generated once with numpy at start-up (float32, with a 5 ms fade in and
   out to avoid clicks). There are no audio files in the repo. WARNING: two 880 Hz beeps
   (150 ms on, 100 ms off). ALARM: about 1 s of alternating 1000 Hz / 1500 Hz beeps.
+  CUE: one 100 ms 660 Hz beep at 60% volume (guided calibration: tells the driver
+  when to close and reopen their eyes without looking at the screen).
+- A CUE never cuts a WARNING / ALARM pattern that is still playing: the worker holds
+  it until that pattern's length has passed (it waits on the queue with that
+  timeout, so new commands still get through), or plays it right after a STOP.
   Tone shapes are code constants (presentation, not thresholds); the volume is in config.
 - `SoundSink` owns a daemon worker thread and a small queue. `emit` calls
   `put_nowait`; when the queue is full, the oldest command is dropped, and STOP always

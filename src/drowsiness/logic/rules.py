@@ -13,6 +13,13 @@
 | yawning           | >= warning_count yawns (MAR > threshold >= 1 s) in window     | DROWSY_WARNING
 
 REASONS lists them in priority order. Pure: no I/O, no clocks.
+
+Eye closure: with a guided closed-eye EAR, openness = (EAR - closed) / (open - closed)
+clamped to [0, 1] and closed means openness < eyes.closed_ratio (true P80), where closed
+is never below the passive estimate (so guided can only make it more sensitive). Otherwise
+(passive) openness = EAR / open and the closed EAR is estimated as
+eyes.closed_ear_fraction x open. The yawn MAR threshold is per driver when guided step 3
+measured the mouth, else yawn.mar_threshold.
 """
 
 from __future__ import annotations
@@ -109,6 +116,8 @@ class RuleEngine:
             closed_now = None
         elif cal.fallback:
             closed_now = openness < cfg.eyes.ear_fallback_closed
+        elif cal.has_closed_ear:
+            closed_now = openness < cfg.eyes.closed_ratio  # P80 with the measured closed EAR
         else:
             frac = cfg.eyes.closed_ear_fraction
             closed_now = openness < frac + cfg.eyes.closed_ratio * (1.0 - frac)  # P80
@@ -130,9 +139,9 @@ class RuleEngine:
         # Mouth: a yawn is MAR above threshold for min_duration_s, counted once per opening.
         # หาว = MAR เกินเกณฑ์นาน >= min_duration_s นับ 1 ครั้งต่อการอ้าปาก 1 ครั้ง
         mar = self._mouth_smoother.update(t, f.mar if f.face_found else None)
-        mouth_open = self._mouth_open.update(
-            t, None if mar is None else mar > cfg.yawn.mar_threshold
-        )
+        mar_threshold = self.mar_threshold(cal)
+        metrics["mar_threshold"] = mar_threshold
+        mouth_open = self._mouth_open.update(t, None if mar is None else mar > mar_threshold)
         mouth_open_s = self._mouth_open.duration(t)
         if mouth_open_s >= cfg.yawn.min_duration_s and not self._yawn_counted:
             self._yawns.add(t)
@@ -206,11 +215,40 @@ class RuleEngine:
         }
         return [r for r in REASONS if active[r]], metrics
 
-    @staticmethod
-    # fallback: ใช้ EAR ตรงๆ; ปกติ: EAR / EAR ฐาน เฉลี่ยของตาที่มีค่า
-    def _openness(f: FrameFeatures, cal: Calibration) -> float | None:
+    # เกณฑ์ MAR ของการหาว: guided วัดปากปิด/อ้าได้ -> เกณฑ์ของคนนี้ (จำกัดช่วง)
+    # ไม่งั้นใช้ค่าตายตัว yawn.mar_threshold
+    def mar_threshold(self, cal: Calibration) -> float:
+        """Per-driver MAR threshold when guided step 3 measured it, else the fixed one."""
+        y = self.cfg.yawn
+        if cal.mar_closed is None or cal.mar_open is None:
+            return y.mar_threshold
+        raw = cal.mar_closed + y.mar_open_fraction * (cal.mar_open - cal.mar_closed)
+        return max(y.mar_min, min(y.mar_max, raw))
+
+    # fallback: ใช้ EAR ตรงๆ
+    # guided (มี EAR ตอนหลับตา): (EAR - ปิด) / (เปิด - ปิด) จำกัดไว้ใน [0, 1]
+    #   ค่า "ปิด" ไม่ต่ำกว่าค่าที่ passive เดา (closed_ear_fraction x เปิด): guided จึง
+    #   เพิ่มความไวได้อย่างเดียว ไม่มีทางพลาดการหลับตาที่ passive จับได้
+    # passive: EAR / EAR ฐาน; เฉลี่ยของตาที่มีค่า
+    def _openness(self, f: FrameFeatures, cal: Calibration) -> float | None:
         if cal.fallback:
             return _mean([e for e in (f.ear_left, f.ear_right) if e is not None])
+        if cal.has_closed_ear:
+            frac = self.cfg.eyes.closed_ear_fraction
+            triples = (
+                (f.ear_left, cal.ear_open_left, cal.ear_closed_left),
+                (f.ear_right, cal.ear_open_right, cal.ear_closed_right),
+            )
+            values = []
+            for ear, open_, closed in triples:
+                if ear is None or open_ is None or closed is None:
+                    continue
+                # A squeezed closure at calibration reads lower than drowsy, drooping
+                # lids: never use a closed EAR below the passive estimate.
+                closed = max(closed, frac * open_)
+                if open_ > closed:
+                    values.append(min(1.0, max(0.0, (ear - closed) / (open_ - closed))))
+            return _mean(values)
         pairs = ((f.ear_left, cal.ear_open_left), (f.ear_right, cal.ear_open_right))
         return _mean([ear / open_ for ear, open_ in pairs if ear is not None and open_])
 
